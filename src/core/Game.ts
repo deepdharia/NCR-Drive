@@ -1,6 +1,16 @@
 import * as THREE from 'three';
-import { FrameMetrics } from './FrameMetrics';
+import { FrameMetrics, AutoQuality, TIER_ORDER } from './FrameMetrics';
+import { Effects } from '../effects/Effects';
+import { Headlights } from '../rendering/Headlights';
+import { TIME_OF_DAY } from '../rendering/DaylightRig';
+import type { TimeOfDayPreset } from '../rendering/DaylightRig';
+import { collectVehicleLampMaterials, applyVehicleLamps } from '../rendering/NightLamps';
+import type { VehicleLampMaterials } from '../rendering/NightLamps';
+import { PostGrade } from '../rendering/PostGrade';
+import { vibrateTap } from '../systems/Haptics';
+import type { QualityPreset } from '../rendering/QualityProfile';
 import { CollisionWorld } from './CollisionWorld';
+import type { Solid } from './CollisionWorld';
 import { PlayerController } from '../player/PlayerController';
 import { PlayerView } from '../player/PlayerView';
 import { VehicleController } from '../vehicle/VehicleController';
@@ -17,22 +27,36 @@ import { CourierMission, COURIER_TARGET } from '../systems/CourierMission';
 import { Neighborhood, MARKET, shops, seats, freshNeighborhood } from '../systems/Neighborhood';
 import { MarketView } from '../world/MarketView';
 import { StreetPeople } from '../people/StreetPeople';
+import { onPeopleProgress, onPeopleReady } from '../people/HumanoidView';
 import { StreetAudio } from '../systems/StreetAudio';
 import type { WalletSnapshot } from '../systems/Neighborhood';
 import { defaultSettings, loadProgress, writeProgress } from '../systems/ProgressStore';
 import { recoverToRoad } from '../systems/RecoverySystem';
 import { createDistrictLayout } from '../world/DistrictLayout';
-import { motorPoolBays, roadsideRetreat, nearestRoad, projection, ends } from '../world/WorldRoads';
+import { roadRoute } from '../systems/Navigation';
+import { motorPoolBays, roadsideRetreat, nearestRoad, projection, ends, regionAt } from '../world/WorldRoads';
 import { RegionalView } from '../world/RegionalView';
 import { DistrictView } from '../world/DistrictView';
+import { NcrLandmarks } from '../world/NcrLandmarks';
+import { RoadDetail } from '../world/RoadDetail';
+import { StreetProps } from '../world/StreetProps';
+import { BuildingKit } from '../world/BuildingKit';
 import { CentralDelhiView } from '../world/CentralDelhiView';
 import { nextQuality, QUALITY, resolvedQuality } from '../rendering/QualityProfile';
 import { GameUI } from '../ui/GameUI';
+import { GameClock, PRESET_ANCHOR_MINUTES } from '../systems/GameClock';
+import { trafficTargetCount } from '../systems/TrafficDensity';
+import { WantedSystem } from '../systems/WantedSystem';
+import { PhoneState } from '../systems/PhoneState';
+import type { PhoneTab } from '../systems/PhoneState';
 import { ClusterView } from '../world/ClusterView';
 import { LocalPopulation } from '../people/LocalPopulation';
 import { CLUSTERS, CLUSTER_SHOPS, goodsJobById, shopLabel } from '../world/ClusterData';
 import type { Cluster, ClusterShop } from '../world/ClusterData';
 import { Reservations } from '../systems/Neighborhood';
+
+/** DaylightRig preset → PostGrade preset (names differ: evening = golden hour). */
+const GRADE_PRESET = { morning: 'late-morning', evening: 'golden-hour', dusk: 'dusk', night: 'night' } as const;
 
 /** One owner for simulation, rendering, DOM controls and their lifecycle. */
 export class Game {
@@ -42,9 +66,13 @@ export class Game {
   private player = new PlayerController();
   private fleet = VEHICLE_SPECS.map(spec => new VehicleController(spec));
   private selected = 0;
-  private get cars():VehicleController[] {return [...this.fleet,...this.traffic.cars];}
+  /** All cars, built once: the fleet + traffic rosters are fixed at
+   * construction (the one civilian push happens in the constructor), so
+   * the old getter re-spread them into a fresh array on EVERY `car`
+   * access — dozens of allocations per 120 Hz step. */
+  private cars: VehicleController[] = [];
   private get car(): VehicleController { return this.cars[this.selected]; }
-  private traffic = new TrafficSystem();
+  private traffic = new TrafficSystem(12, { mixed: true });
   private story = new StoryMission();
   private playerView = new PlayerView();
   private fleetViews = VEHICLE_SPECS.map((spec, i) => new VehicleView(spec, `DL 1C AB ${4092 + i}`));
@@ -53,12 +81,23 @@ export class Game {
   private district: DistrictView;
   private central: CentralDelhiView;
   private regional: RegionalView;
+  private landmarks: NcrLandmarks;
+  private roadDetail!: RoadDetail;
+  private streetProps!: StreetProps;
+  private buildingKit!: BuildingKit;
   private camera: CameraRig;
   private input: InputController;
   private interaction: InteractionSystem;
   private mission = new CourierMission();
   private neighborhood!:Neighborhood;
   private market!:MarketView;private people!:StreetPeople;private audio=new StreetAudio();
+  private headlights = new Headlights();
+  private vehicleLamps: VehicleLampMaterials = { headlamps: [], tails: [] };
+  private effects!: Effects;
+  private postGrade!: PostGrade;
+  private autoQuality = new AutoQuality();
+  private autoQualityTier: QualityPreset | undefined;
+  private headlightCar = -1;
   private clusters!:ClusterView;private populations:LocalPopulation[]=[];
   private clusterShop?:ClusterShop;private seatReservations?:Reservations;
   private photoMode=false;private circuit?:{cluster:Cluster;next:number;saveFailed?:boolean};
@@ -70,6 +109,13 @@ export class Game {
   private saveAvailable = true;
   private saveWritable = true;
   private settings = defaultSettings();
+  /** Phase 1 — running in-game clock (the presets are times on it now),
+   * wanted system, and the DelhiOS phone state machine. */
+  private clock: GameClock;
+  private wanted = new WantedSystem();
+  private phoneState = new PhoneState();
+  /** Phase 1 — sustained-speeding timer (10 Hz block, seconds over the limit). */
+  private speedTimer = 0;
   private ui: GameUI;
   private started = false;
   private paused = false;
@@ -93,31 +139,51 @@ export class Game {
       this.saveProgress();
     } catch { this.saveAvailable = this.saveWritable = false; }
     this.neighborhood ??= new Neighborhood({cash:this.mission.cash,neighborhood:freshNeighborhood()},next=>this.commitNeighborhood(next));
+    // Phase 1 — the clock resumes from the saved time (or its preset anchor).
+    this.clock = new GameClock(this.settings.clockMinutes ?? PRESET_ANCHOR_MINUTES[this.settings.timeOfDay ?? 'morning']);
     const mobile = matchMedia('(pointer: coarse)').matches;
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, mobile ? 1.25 : 1.5));
     this.renderer.setSize(root.clientWidth, root.clientHeight);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping; this.renderer.toneMappingExposure = 1.0;
+    // Explicit, not assumed: three r152+ defaults to sRGB output, but the
+    // grade depends on it — pin it here so a default change can't silently
+    // wash the scene out. (Verified: ACES + sRGB were both already set.)
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.shadowMap.enabled = true; this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.domElement.className = 'game-canvas'; this.renderer.domElement.setAttribute('aria-label', 'NCR Drive 3D district');
     const overlay = document.createElement('div'); overlay.className = 'overlay';
     root.replaceChildren(this.renderer.domElement, overlay);
     const layout = createDistrictLayout(); this.world = new CollisionWorld(layout.solids);
     this.district = new DistrictView(this.scene, layout, this.renderer);
-    this.central = new CentralDelhiView(this.scene);
-    this.regional = new RegionalView(this.scene);
-    this.market=new MarketView(this.scene);this.people=new StreetPeople(this.scene);
+    this.central = new CentralDelhiView(this.scene, this.district.lighting);
+    this.regional = new RegionalView(this.scene, this.district.lighting);
+    this.landmarks = new NcrLandmarks(this.scene, this.district.lighting);
+    this.roadDetail = new RoadDetail(this.scene);
+    this.streetProps = new StreetProps(this.scene, this.district.lighting);
+    this.buildingKit = new BuildingKit(this.scene, this.district.lighting);
+    this.effects = new Effects(this.scene);
+    this.regional.roadMaterials.forEach(material => this.effects.registerRoadMaterial(material));
+    this.postGrade = new PostGrade(this.renderer, root, GRADE_PRESET[this.district.lighting.currentTimeOfDay]);
+    this.traffic.onHonk = () => this.audio.horn();
+    this.traffic.applyQuality(resolvedQuality(this.settings));
+    this.market=new MarketView(this.scene);this.people=new StreetPeople(this.scene, resolvedQuality(this.settings));
     this.clusters=new ClusterView(this.scene);this.populations=CLUSTERS.map(c=>new LocalPopulation(this.scene,c.population,c.id));
     motorPoolBays.forEach((bay,i)=>{this.fleet[i+1].position={x:bay.x,z:bay.z};this.fleet[i+1].yaw=bay.yaw;});
     const civilian=new VehicleController(VEHICLE_SPECS[0]);civilian.position={x:-182,z:12.5};civilian.yaw=Math.PI/2;civilian.occupant=`driver-${civilian.id}`;this.fleet.push(civilian);this.fleetViews.push(new VehicleView(civilian.spec,'DL 4C LM 5831'));
+    this.cars = [...this.fleet, ...this.traffic.cars];
     this.scene.add(this.playerView.group, ...this.fleetViews.map(v => v.group), ...this.trafficViews.map(v => v.group));
+    // Phase 1 — collect the vehicle lamp materials once (named materials on
+    // the merged car bodies); night running lights are applied from
+    // applySettings / updateViews without touching VehicleView.
+    this.vehicleLamps = collectVehicleLampMaterials([...this.fleetViews.map(v => v.group), ...this.trafficViews.map(v => v.group)]);
     this.camera = new CameraRig(root.clientWidth / root.clientHeight);
     this.interaction = new InteractionSystem(this.player, this.car, this.world, () => [...this.otherCars(),...this.people.colliders,...this.populations.flatMap(p=>p.colliders)]);
     this.interaction.onDisplaced=(id,point)=>{const target=roadsideRetreat(point);this.people.displace(id,point,this.world.isClear(target,0.35,0,1.8,this.otherCars())?target:point);this.ui.toast('Driver retreats. Nearby neighbors are startled.');};
     this.interaction.onTransferred=()=>{this.input.reset();this.input.reverse=false;if(this.car.driving)this.camera.enterVehicle();this.refreshUI();};
     this.player.teleport({ x: this.interaction.door.x - 0.45, z: this.interaction.door.z });
     this.input = new InputController(this.renderer.domElement, {
-      interact: () => this.interact(), phone: () => this.togglePhone(), pause: () => this.togglePause(),
+      interact: () => this.interact(), phone: () => this.togglePhone(), pause: () => this.togglePause(), horn: () => this.audio.horn(), timeOfDay: () => this.cycleTimeOfDay(),
       rotate: (dx, dy) => this.camera.rotate(dx * this.settings.cameraSensitivity, dy * this.settings.cameraSensitivity, this.car.driving), tap: (x, y) => this.tapCar(x, y),
     });
     this.ui = new GameUI(overlay, this.input, {
@@ -126,14 +192,17 @@ export class Game {
       quality: () => {
         this.settings.graphicsQuality = nextQuality(resolvedQuality(this.settings));
         this.settings.performanceMode = this.settings.graphicsQuality === 'low';
+        this.autoQualityTier = undefined; this.autoQuality.reset();
         this.applySettings(); this.saveProgress(); this.refreshUI();
         this.renderer.render(this.scene, this.camera.camera);
       },
+      timeOfDay: () => this.cycleTimeOfDay(),
       sensitivity: (kind, value) => {
         if (!Number.isFinite(value) || value < 0.5 || value > 1.5) return;
         this.settings[kind] = value; this.applySettings(); this.saveProgress(); this.refreshUI();
       },
       recover: () => this.recover(),
+      phoneTab: (tab: PhoneTab) => { if (this.phoneState.selectTab(tab)) this.ui.setPhoneTab(tab); },
       accept: () => {
         if (!this.jobBusy && this.mission.accept()) { this.phone = false; this.syncScreen(); this.ui.toast('Parcel collected. Follow DelhiNav and deliver on foot.'); }
       },
@@ -153,11 +222,19 @@ export class Game {
       receiveGoods:()=>{const position=this.car.driving?this.car.position:this.player.position;this.neighborhood.cash=this.mission.cash;if(this.neighborhood.confirmGoods(position,this.car.driving?this.car.kmh:this.player.speed*3.6)){this.mission.cash=this.neighborhood.cash;this.phone=false;this.syncScreen();}this.ui.toast(this.neighborhood.message);this.refreshUI();},
       cancelGoods:()=>{this.neighborhood.cancelGoods();this.refreshUI();},
       exitPhoto:()=>this.exitPhotoMode(),
-      waypoint:(point)=>{const road=nearestRoad(point);this.waypoint=projection(point,...ends(road)).point;this.ui.toast('Waypoint set — follow the gold marker.');this.refreshUI();},
+      waypoint:(point)=>{const road=nearestRoad(point);const snap=projection(point,...ends(road));if(snap.distance>60){this.ui.toast('Tap on a road to set a waypoint.');return;}const from=this.car.driving?this.car.position:this.player.position;if(!roadRoute(from,snap.point).length){this.ui.toast('No route from here — drive closer first.');return;}this.waypoint=snap.point;vibrateTap();this.ui.toast('Waypoint set — follow the gold marker.');this.refreshUI();},
       clearWaypoint:()=>{this.waypoint=undefined;this.ui.toast('Waypoint cleared.');this.refreshUI();},
       audio:()=>{this.settings.muted=!this.settings.muted;this.applySettings();this.saveProgress();},
       volume:value=>{if(Number.isFinite(value)&&value>=0&&value<=1){this.settings.volume=value;this.applySettings();this.saveProgress();}},
+      // Phase 5 — music volume slider (pause screen). Same guard + save path as master volume.
+      musicVolume:value=>{if(Number.isFinite(value)&&value>=0&&value<=1){this.settings.musicVolume=value;this.applySettings();this.saveProgress();}},
     });
+    // Phase 6 — character GLB loads in the background (main.ts started it);
+    // the welcome screen shows real download progress, and drivers /
+    // pedestrians upgrade from placeholders when it lands. No gameplay
+    // waits on it: HumanoidView builds a placeholder until the rig arrives.
+    onPeopleProgress((progress) => this.ui.setPeopleProgress(progress));
+    onPeopleReady(() => { if (this.started) this.ui.toast('Delhi residents have arrived.'); });
     this.applySettings(); this.syncScreen(); this.updateViews(1); this.renderer.render(this.scene, this.camera.camera);
     window.addEventListener('resize', this.resize, { signal: this.abort.signal });
     window.addEventListener('blur',()=>{if(this.started){if(this.modal)this.closeShop();this.paused=true;this.phone=false;this.syncScreen();}}, {signal:this.abort.signal});
@@ -180,10 +257,17 @@ export class Game {
   private applySettings(): void {
     const mobile = matchMedia('(pointer: coarse)').matches;
     this.input.steeringSensitivity = this.settings.steeringSensitivity;
-    const quality = resolvedQuality(this.settings), profile = QUALITY[quality];
+    const quality = this.autoQualityTier ?? resolvedQuality(this.settings), profile = QUALITY[quality];
     this.renderer.shadowMap.enabled = profile.shadowSize > 0;
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, mobile ? Math.min(1.25, profile.pixelRatio) : profile.pixelRatio));
-    this.district.setQuality(quality); this.central.setQuality(quality); this.regional.setQuality(quality);
+    this.district.setQuality(quality); this.central.setQuality(quality); this.regional.setQuality(quality); this.landmarks.setQuality(quality);
+    this.traffic.applyQuality(quality);
+    this.roadDetail.setQuality(quality); this.streetProps.setQuality(quality); this.buildingKit.setQuality(quality);
+    this.district.lighting.setTimeOfDay(this.clock.preset);
+    this.headlights.setActive(this.district.lighting.headlightsOn);
+    applyVehicleLamps(this.vehicleLamps, this.district.lighting.headlightsOn);
+    this.postGrade.setPreset(GRADE_PRESET[this.district.lighting.currentTimeOfDay]);
+    this.postGrade.setQuality(quality);
     this.ui.setSettings(this.settings);this.audio.settings(this.settings,!this.started||this.paused||this.phone);
   }
   private recover(): void {
@@ -197,9 +281,64 @@ export class Game {
     this.syncScreen(); this.updateViews(1); this.renderer.render(this.scene, this.camera.camera);
     this.ui.toast('Back on a clear road. Recovery is free; active jobs cancelled with no payout.');
   }
+  /** Phase 1 — the T key / HUD button now jumps the running clock to the
+   * next preset's anchor time (morning 10:00 → evening 17:30 → dusk 19:15
+   * → night 22:00), instead of swapping a static preset. The clock keeps
+   * advancing from there; the saved preset stays in sync. */
+  private cycleTimeOfDay(): void {
+    const next: TimeOfDayPreset = this.clock.jumpToNextPreset();
+    this.settings.timeOfDay = next;
+    this.settings.clockMinutes = this.clock.current;
+    this.applySettings(); this.saveProgress(); this.refreshUI();
+    this.ui.toast(`Time of day: ${TIME_OF_DAY[next].label} · ${this.clock.label}.`);
+    this.renderer.render(this.scene, this.camera.camera);
+  }
   private togglePhone(): void {
     if (!this.started || this.paused || this.modal || this.interaction.busy || this.handover>0) return;
-    this.phone = !this.phone; this.syncScreen();
+    this.phoneState.togglePhone();
+    this.phone = this.phoneState.open;
+    if (this.phone) this.syncPhonePanel();
+    this.syncScreen();
+  }
+  /** Fill the DelhiOS shell with live state when it opens (the sim is
+   * paused while the phone is open, so the 10 Hz refresh can't do it). */
+  private syncPhonePanel(): void {
+    this.ui.setPhoneTab(this.phoneState.tab);
+    this.ui.setWanted(this.wanted.level, this.wanted.status);
+    this.ui.setPhoneMissions(this.missionLines());
+    this.ui.setClockTime(this.clock.current);
+  }
+  /** Missions tab (v1 shell): whatever the mission framework reports now,
+   * plus the honest line that the Delivery Boy chain lands in Phase 2. */
+  private missionLines(): string[] {
+    const lines: string[] = [];
+    if (this.story.active) lines.push(`${this.story.step.title} — ${Math.ceil(this.story.remaining)}s left`);
+    else lines.push('Kabir’s Evening Run — available in City Stories below');
+    if (this.mission.state === 'active') lines.push('Shivaji Stadium Courier Run — parcel in hand, deliver on foot');
+    else if (this.mission.state === 'available') lines.push('Shivaji Stadium Courier Run — available in Hustle below');
+    else lines.push('Shivaji Stadium Courier Run — delivered · ₹750 earned');
+    if (this.neighborhood.active) lines.push('Neighbourhood job in progress — see the job card below');
+    lines.push('Delivery Boy chain (8 missions) arrives in Phase 2.');
+    return lines;
+  }
+  /**
+   * Phase 1 — impact offenses. Called once per step while the driven car
+   * reports a hard jolt. A pedestrian within 1.2 m is a hit (+2); another
+   * car within 3 m is a collision (+1); a wall scrape with nobody near
+   * is not an offense. The WantedSystem's per-kind cooldowns stop one
+   * crash stacking the level across consecutive steps.
+   */
+  private detectImpactOffense(): void {
+    const pos = this.car.position;
+    const hitPerson = [...this.people.people, ...this.populations.flatMap(p => p.people)]
+      .some(p => p.state !== 'vendor' && distance(p.position, pos) < 1.2);
+    if (hitPerson) {
+      const before = this.wanted.level;
+      if (this.wanted.recordOffense('hitPedestrian') > before) this.ui.toast('You hit a pedestrian! The police are coming.');
+      return;
+    }
+    const hitCar = this.otherCars().some(c => distance({ x: c.x, z: c.z }, pos) < 3);
+    if (hitCar) this.wanted.recordOffense('hitCar');
   }
   private togglePause(): void {
     if (!this.started) return;
@@ -242,27 +381,59 @@ export class Game {
   private refreshUI(): void {
     this.selectNearbyCar();
     const focus=this.car.driving?this.car.position:this.player.position;
-    if(this.waypoint&&distance(focus,this.waypoint)<15){this.waypoint=undefined;this.ui.toast('Waypoint reached.');}
+    if(this.waypoint&&distance(focus,this.waypoint)<15){this.waypoint=undefined;vibrateTap();this.ui.toast('Waypoint reached.');}
     const target = this.waypoint??(this.story.active ? this.story.step.target : this.mission.state==='active'?COURIER_TARGET:this.neighborhood.active?(this.neighborhood.activeTarget??MARKET):MARKET);
     this.district.delivery.visible = distance(target,this.car.driving?this.car.position:this.player.position)>20 || this.jobBusy;
     this.district.delivery.position.set(target.x, 0, target.z);
 
     this.ui.update(this.player, this.car, this.interaction, this.mission, this.neighborhood, this.saveAvailable, this.story,this.contextPrompt(),this.interaction.busy||this.handover>0,this.waypoint);
+    this.ui.setClockTime(this.clock.current);
+    this.ui.setWanted(this.wanted.level, this.wanted.status);
   }
   private updateViews(dt: number): void {
     if(this.handover>0)this.playerView.overrideAnimation='pay';else if(this.interaction.busy)this.playerView.overrideAnimation=this.interaction.animation;else if(!this.seated&&!this.modal)this.playerView.overrideAnimation=undefined;
     this.playerView.updatePlayer(this.player, dt);
     if(this.interaction.busy){const t=this.interaction.progress,door=this.interaction.door,seat=localToWorld({x:-0.35,z:-0.2},this.car.position,this.car.yaw),f=this.interaction.occupiedEntry?0:this.interaction.exiting?1-t:t;this.playerView.group.visible=true;this.playerView.group.position.set(door.x+(seat.x-door.x)*f,0.045*(1-f)+0.18*f,door.z+(seat.z-door.z)*f);this.playerView.group.rotation.y=this.car.yaw+(this.interaction.occupiedEntry?Math.PI/2:0);}
     const focus=this.car.driving ? this.car.position : this.player.position;
-    const quality = resolvedQuality(this.settings);
+    // Phase 7 (QA): vehicle detail must follow the *effective* tier, not
+    // the manual setting — applySettings() already applies AutoQuality's
+    // step-down to pixel ratio / shadows / scenery, but updateViews read
+    // resolvedQuality() directly, so a stepped-down tier still drew
+    // detailed bodies out to the higher tier's distance. Same expression
+    // as applySettings(); AutoQuality never persists, so nothing is saved.
+    const quality = this.autoQualityTier ?? resolvedQuality(this.settings);
     this.fleetViews.forEach((view,i)=>{view.group.visible=distance(this.fleet[i].position,focus)<450;if(view.group.visible){view.update(this.fleet[i],dt);view.setDetail(distance(this.fleet[i].position,focus),quality);}});
-    this.trafficViews.forEach((view,i)=>{view.group.visible=distance(this.traffic.cars[i].position,focus)<450;if(view.group.visible){view.update(this.traffic.cars[i],dt);view.setDetail(distance(this.traffic.cars[i].position,focus),quality);}});
+    this.trafficViews.forEach((view,i)=>{view.group.visible=distance(this.traffic.cars[i].position,focus)<450;if(view.group.visible){view.update(this.traffic.cars[i],dt);view.setDetail(distance(this.traffic.cars[i].position,focus),quality);view.setPolice(this.traffic.isPolice(i));const side=this.traffic.indicatorSide(i);view.setIndicator(this.traffic.isPolice(i)?'hazard':side==='none'?'off':side);}});
     this.central.update(focus);this.market.update(dt,focus);
     this.clusters.update(focus);
-    const audible=this.car.driving?this.car:this.cars.filter(c=>c.owner==='ai'&&Math.abs(c.speed)>0.1&&distance(c.position,focus)<90).sort((a,b)=>distance(a.position,focus)-distance(b.position,focus))[0];
+    // Nearest audible AI car, without the per-frame filter+sort allocation.
+    let audible: VehicleController | undefined;
+    if (this.car.driving) audible = this.car;
+    else {
+      let nearest = 90;
+      for (const c of this.cars) {
+        if (c.owner !== 'ai' || Math.abs(c.speed) <= 0.1) continue;
+        const d = distance(c.position, focus);
+        if (d < nearest) { nearest = d; audible = c; }
+      }
+    }
     this.audio.update(focus,this.camera.yaw,audible?.position??this.car.position,audible?.speed??0,!!audible,audible?.braking??false,audible?.steering??0);
     this.regional.update(this.car.driving ? this.car.position : this.player.position);
+    this.effects.update(dt, this.car);
+    if (this.selected !== this.headlightCar) {
+      this.headlightCar = this.selected;
+      const view = this.selected < this.fleetViews.length ? this.fleetViews[this.selected] : this.trafficViews[this.selected - this.fleetViews.length];
+      if (view) this.headlights.attachTo(view.group); else this.headlights.detach();
+    }
+    this.landmarks.update(this.car.driving ? this.car.position : this.player.position);
+    this.roadDetail.update(this.car.driving ? this.car.position : this.player.position);
+    this.streetProps.update(this.car.driving ? this.car.position : this.player.position);
+    this.buildingKit.update(this.car.driving ? this.car.position : this.player.position);
     this.district.update(this.car.driving ? this.car.position : this.player.position); this.camera.update(dt, this.player, this.car, this.world);
+    // Phase 1 — VehicleView.update rewrites the tail-lamp material every
+    // frame, so the night running-light floor is re-raised here, after it.
+    // Scalar writes only; no-op by day (applyVehicleLamps only raises tails at night).
+    applyVehicleLamps(this.vehicleLamps, this.district.lighting.headlightsOn);
   }
   private frame = (time: number): void => {
     const frameMs=time-this.lastTime;
@@ -273,14 +444,26 @@ export class Game {
     if(this.photoMode){this.framePhoto();return;}
     if(this.modal){this.people.update(dt,this.world,this.cars,this.player.position,this.player.position);this.populations.forEach(p=>p.update(dt,this.world,this.cars,this.player.position,this.player.position));this.updateViews(dt);this.renderer.render(this.scene,this.camera.camera);return;}
     this.metrics.add(frameMs);
+    // Phase 1 — the clock runs while playing (never while paused, phoned
+    // or in a menu: the loop returns early there). A preset-band change
+    // re-applies lighting / headlights and persists the time.
+    if (this.clock.advance(dt)) {
+      this.settings.timeOfDay = this.clock.preset;
+      this.settings.clockMinutes = this.clock.current;
+      this.applySettings();
+      this.saveProgress();
+    }
     const step = 1 / 120;
     this.accumulator = Math.min(0.1, this.accumulator + dt);
     while (this.accumulator >= step) {
       this.handover=Math.max(0,this.handover-step);this.interaction.update(step);
-      if (!this.car.driving && !this.seated && !this.interaction.busy && this.handover<=0) this.player.update(step, this.input.foot(), this.camera.yaw, this.world, this.car.collider, [...this.otherCars(),...this.people.colliders]);
-      if(!this.interaction.busy)this.car.update(step, this.input.drive(), this.world, [...this.otherCars(),...this.people.colliders]);
-      const pedestrian = { ...this.player.position, width: 0.8, depth: 0.8, height: 1.8, yaw: 0 };
-      this.traffic.update(step, this.world, [...this.fleet.map(c => c.collider), ...this.people.colliders,...(!this.car.driving ? [pedestrian] : [])], this.car.driving ? this.car.position : this.player.position);
+      if (!this.car.driving && !this.seated && !this.interaction.busy && this.handover<=0) this.player.update(step, this.input.foot(), this.camera.yaw, this.world, this.car.collider, this.stepSolidsWithPeople());
+      if(!this.interaction.busy)this.car.update(step, this.input.drive(), this.world, this.stepSolidsWithPeople());
+      // Phase 1 — wanted offenses from impacts: only the driven car's hard
+      // jolt counts, and only when a person or another car is actually
+      // touching it (a wall scrape is not an offense).
+      if (this.car.driving && this.car.impact) this.detectImpactOffense();
+      this.traffic.update(step, this.world, this.trafficObstacles(), this.car.driving ? this.car.position : this.player.position);
       const focus=this.car.driving?this.car.position:this.player.position;
 
       if(this.seated&&this.standing>0){this.standing-=step;if(this.standing<=0){const exits=[{x:this.player.position.x,z:this.player.position.z+0.85},{x:this.player.position.x-1,z:this.player.position.z+0.6}];const clear=exits.find(p=>this.world.isClear(p,0.32,0,1.8,[...this.cars.map(c=>c.collider),...this.people.colliders]));if(clear){this.stand(true);this.player.teleport(clear);}else{this.standing=0;this.playerView.overrideAnimation='sit';this.ui.toast('Someone is in front of the seat. Wait, then press F to stand.');}}}
@@ -304,10 +487,61 @@ export class Game {
     this.updateViews(dt); this.renderer.render(this.scene, this.camera.camera);
     this.uiElapsed += dt;
     if (this.uiElapsed > 0.1) { this.uiElapsed = 0; this.refreshUI();
+      // Phase 1 — 10 Hz is enough for all of this (nearestRoad is O(roads),
+      // and none of it needs per-step precision): living traffic density
+      // by district + clock hour, sustained speeding, wanted decay and
+      // police assignment.
+      const focus = this.car.driving ? this.car.position : this.player.position;
+      const effectiveQuality = this.autoQualityTier ?? resolvedQuality(this.settings);
+      this.traffic.setActiveLimit(trafficTargetCount({ quality: effectiveQuality, region: regionAt(focus), hour: Math.floor(this.clock.current / 60) }));
+      if (this.car.driving) {
+        const limit = nearestRoad(focus).speedKmh;
+        if (this.car.kmh > limit + 20) {
+          this.speedTimer += 0.1;
+          if (this.speedTimer >= 2) { this.speedTimer = 0; this.wanted.recordOffense('speeding'); }
+        } else this.speedTimer = 0;
+      } else this.speedTimer = 0;
+      const policeIdx = this.traffic.policeIndices();
+      const nearestPursuer = policeIdx.length ? Math.min(...policeIdx.map(i => distance(this.traffic.cars[i].position, focus))) : Infinity;
+      const outcome = this.wanted.update(0.1, { hidden: nearestPursuer > 60, speedKmh: this.car.driving ? this.car.kmh : this.player.speed * 3.6, nearestPursuerM: nearestPursuer });
+      if (outcome === 'busted') { this.ui.toast('Busted! The police caught up — wanted level cleared.'); this.wanted.clearStatus(); }
+      else if (outcome === 'escaped') { this.ui.toast('You lost them. Wanted level cleared.'); this.wanted.clearStatus(); }
+      this.traffic.setPolice(this.wanted.pursuers, this.wanted.pursuers > 0 ? { ...focus } : null);
       const frames=this.metrics.percentiles,info=this.renderer.info;
-      this.ui.renderStats(`Frame ms p50 ${frames.p50.toFixed(1)} / p95 ${frames.p95.toFixed(1)} · ${info.render.calls} draws · ${info.render.triangles} triangles · ${info.memory.geometries} geometries / ${info.memory.textures} textures`); }
+      this.ui.renderStats(`Frame ms p50 ${frames.p50.toFixed(1)} / p95 ${frames.p95.toFixed(1)} · ${info.render.calls} draws · ${info.render.triangles} triangles · ${info.memory.geometries} geometries / ${info.memory.textures} textures`);
+      const ceiling = resolvedQuality(this.settings), current = this.autoQualityTier ?? ceiling;
+      const action = this.autoQuality.evaluate(frames.p95, current, ceiling, time);
+      if (action === 'step-down' || action === 'step-up') { const index = TIER_ORDER.indexOf(current); this.autoQualityTier = TIER_ORDER[index + (action === 'step-down' ? -1 : 1)]; this.applySettings(); } }
   };
-  private otherCars() { return this.cars.filter(c=>c!==this.car).map(c=>c.collider); }
+  /** Step-loop scratch: the 120 Hz loop rebuilds these arrays in place
+   * every step and never retains them past the call that asked for them.
+   * The old code spread fresh arrays (plus filter/map and a fresh Solid
+   * per car per read) two to three times per step. */
+  private stepSolids: Solid[] = [];
+  private stepObstacles: Solid[] = [];
+  private pedestrianSolid: Solid = { x: 0, z: 0, width: 0.8, depth: 0.8, height: 1.8, yaw: 0 };
+  private otherCars(): Solid[] {
+    // Shared scratch: every caller spreads or consumes it immediately
+    // (interact / recover / the step loop); nothing holds it across a step.
+    const out = this.stepSolids; out.length = 0;
+    for (const c of this.cars) if (c !== this.car) out.push(c.collider);
+    return out;
+  }
+  /** Other cars + Market Lane pedestrians, for player/car collision. */
+  private stepSolidsWithPeople(): Solid[] {
+    const out = this.otherCars();
+    this.people.fillColliders(out);
+    return out;
+  }
+  /** Fleet (including the driven car) + pedestrians + the on-foot player
+   * solid when not driving, for traffic's obstacle set. */
+  private trafficObstacles(): Solid[] {
+    const out = this.stepObstacles; out.length = 0;
+    for (const c of this.fleet) out.push(c.collider);
+    this.people.fillColliders(out);
+    if (!this.car.driving) { this.pedestrianSolid.x = this.player.position.x; this.pedestrianSolid.z = this.player.position.z; out.push(this.pedestrianSolid); }
+    return out;
+  }
   private selectNearbyCar(): void {
     if (this.car.driving || this.interaction.busy || this.seated) return;
     let best = this.selected, nearest = Infinity;
@@ -362,7 +596,7 @@ export class Game {
     this.neighborhood.cash=this.mission.cash;this.payment=this.neighborhood.order(shop.item);if(this.payment===undefined)return;
     this.playerView.overrideAnimation='pay';this.ui.shop('Delhi Wallet · Fictional UPI',`${shop.item.toUpperCase()} · ₹${shop.price}. Confirm to pay and receive one cup. This uses game currency only. Cancel leaves your balance unchanged.`,false,true,false);this.updateViews(0.2);this.renderer.render(this.scene,this.camera.camera);
   }
-  private pay():void {if(this.payment===undefined)return;const id=this.payment;this.payment=undefined;const paid=this.neighborhood.pay(id);this.mission.cash=this.neighborhood.cash;const clusterShop=this.clusterShop;this.closeShop();if(paid){this.handover=1.2;if(clusterShop){const ci=CLUSTERS.findIndex(c=>c.id===clusterShop.cluster);const shopIndex=CLUSTERS[ci]?.shops.findIndex(s=>s.id===clusterShop.id)??-1;if(shopIndex>=0)this.populations[ci]?.serve(shopIndex);}else this.people.serve(this.shopIndex);}this.ui.toast(this.neighborhood.message);}
+  private pay():void {if(this.payment===undefined)return;const id=this.payment;this.payment=undefined;const paid=this.neighborhood.pay(id);this.mission.cash=this.neighborhood.cash;const clusterShop=this.clusterShop;this.closeShop();if(paid){this.handover=1.2;vibrateTap();if(clusterShop){const ci=CLUSTERS.findIndex(c=>c.id===clusterShop.cluster);const shopIndex=CLUSTERS[ci]?.shops.findIndex(s=>s.id===clusterShop.id)??-1;if(shopIndex>=0)this.populations[ci]?.serve(shopIndex);}else this.people.serve(this.shopIndex);}this.ui.toast(this.neighborhood.message);}
   private closeShop():void {this.neighborhood.cancel();this.payment=undefined;this.modal=false;this.clusterShop=undefined;this.playerView.overrideAnimation=undefined;this.ui.closeShop();this.syncScreen();this.updateViews(0.02);this.renderer.render(this.scene,this.camera.camera);}
   private openClusterShop(shop:ClusterShop):void {
     this.clusterShop=shop;
@@ -425,6 +659,7 @@ export class Game {
   };
   dispose(): void {
     if (this.disposed) return; this.disposed = true;
+    this.headlights.dispose(); this.effects.dispose(); this.postGrade.dispose();
     this.audio.dispose();this.people.dispose();this.populations.forEach(p=>p.dispose());this.playerView.dispose();this.fleetViews.forEach(v=>v.dispose());this.trafficViews.forEach(v=>v.dispose());this.interaction.cancel();cancelAnimationFrame(this.frameId); this.abort.abort(); this.input.dispose(); this.ui.dispose();
     const skeletons=new Set<THREE.Skeleton>();
     const geometries = new Set<THREE.BufferGeometry>(), materials = new Set<THREE.Material>(), textures = new Set<THREE.Texture>();
