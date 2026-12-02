@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeStaticMeshes } from '../rendering/MeshUtils';
+import {
+  VEHICLE_GLASS_PBR,
+  VEHICLE_PAINT_PBR,
+  applySharedEnvironment,
+} from '../rendering/VehicleEnvironment';
 
 /**
  * Phase 3 — hero vehicle bodies (procedural, no external assets).
@@ -185,19 +190,24 @@ interface BodyMaterials {
 }
 
 function makeMaterials(color: number, autoYellowBlack: boolean): BodyMaterials {
+  // Phase 1B — paint/glass/chrome PBR values live in VehicleEnvironment
+  // (single source of truth; the same constants drive imported shells).
   const paint = new THREE.MeshPhysicalMaterial({
     color: autoYellowBlack ? 0xf2c200 : color,
-    metalness: 0.15, roughness: 0.32, clearcoat: 0.8, clearcoatRoughness: 0.18,
+    metalness: VEHICLE_PAINT_PBR.metalness, roughness: VEHICLE_PAINT_PBR.roughness,
+    clearcoat: VEHICLE_PAINT_PBR.clearcoat, clearcoatRoughness: VEHICLE_PAINT_PBR.clearcoatRoughness,
+    envMapIntensity: VEHICLE_PAINT_PBR.envMapIntensity,
   });
   paint.name = 'Clearcoat body paint';
   const glass = new THREE.MeshStandardMaterial({
-    color: 0x344f59, roughness: 0.1, metalness: 0.35, transparent: true,
-    opacity: 0.68, depthWrite: false, side: THREE.DoubleSide, envMapIntensity: 1.25,
+    color: 0x344f59, roughness: VEHICLE_GLASS_PBR.roughness, metalness: VEHICLE_GLASS_PBR.metalness,
+    transparent: true,
+    opacity: 0.68, depthWrite: false, side: THREE.DoubleSide, envMapIntensity: VEHICLE_GLASS_PBR.envMapIntensity,
   });
   glass.name = 'Tinted reflective glass';
   const rubber = new THREE.MeshStandardMaterial({ color: 0x16191a, roughness: 0.96 });
   rubber.name = 'Rubber and trim';
-  const chrome = new THREE.MeshStandardMaterial({ color: 0xb5bac0, roughness: 0.26, metalness: 0.85 });
+  const chrome = new THREE.MeshStandardMaterial({ color: 0xb5bac0, roughness: 0.26, metalness: 0.85, envMapIntensity: 1.25 });
   chrome.name = 'Alloy and chrome';
   const interior = new THREE.MeshStandardMaterial({ color: 0x39372f, roughness: 0.95 });
   interior.name = 'Interior upholstery';
@@ -236,6 +246,25 @@ function place(parent: THREE.Object3D, mesh: THREE.Mesh, x: number, y: number, z
   mesh.position.set(x, y, z);
   parent.add(mesh);
   return mesh;
+}
+
+/**
+ * Phase 1B polish — wheel-arch trim: a dark half-ring on each body side
+ * above the wheel, so the wheel reads as sitting in an arch instead of
+ * floating against a flat slab. One shared geometry per body; merged
+ * into the dark batch by mergeStaticMeshes. ~144 tris per arch.
+ */
+function addWheelArches(body: THREE.Group, dims: VehicleBodyDims, mats: BodyMaterials): void {
+  const halfW = dims.width / 2;
+  const archGeo = new THREE.TorusGeometry(dims.wheelRadius + 0.03, 0.035, 6, 12, Math.PI);
+  for (const side of [-1, 1]) {
+    for (const z of [dims.wheelbase / 2, -dims.wheelbase / 2]) {
+      const arch = new THREE.Mesh(archGeo, mats.dark);
+      arch.rotation.y = Math.PI / 2;
+      arch.position.set(side * (halfW + 0.01), dims.wheelRadius, z);
+      body.add(arch);
+    }
+  }
 }
 
 /** One road wheel: tyre + sidewall + rim disc + 5 spokes + hub. */
@@ -288,7 +317,7 @@ interface CarConfig {
   lowerY: number;
   cabin: { w: number; h: number; d: number; y: number; z: number };
   lampY: number;
-  extras: { roofRails?: boolean; spoiler?: boolean; spare?: boolean; bullBar?: boolean; sideSteps?: boolean; cladding?: boolean };
+  extras: { roofRails?: boolean; spoiler?: boolean; spare?: boolean; bullBar?: boolean; sideSteps?: boolean; cladding?: boolean; roundLamps?: boolean; slimLamps?: boolean; grilleSlats?: boolean };
 }
 
 /** Per-kind car configuration (proportions only — the builder is shared). */
@@ -309,25 +338,25 @@ const CAR_CONFIGS: Record<string, CarConfig> = {
   'boxy-offroader': {
     lowerH: 0.78, lowerY: 0.78,
     cabin: { w: 1.6, h: 0.7, d: 2.2, y: 1.5, z: -0.1 }, lampY: 0.95,
-    extras: { spare: true, bullBar: true, cladding: true },
+    extras: { spare: true, bullBar: true, cladding: true, roundLamps: true, grilleSlats: true },
   },
   // Creta-like.
   'mid-suv': {
     lowerH: 0.66, lowerY: 0.66,
     cabin: { w: 1.56, h: 0.58, d: 2.1, y: 1.25, z: -0.3 }, lampY: 0.82,
-    extras: { roofRails: true, cladding: true },
+    extras: { roofRails: true, cladding: true, grilleSlats: true },
   },
   // Scorpio / Fortuner-like.
   'large-suv': {
     lowerH: 0.72, lowerY: 0.72,
     cabin: { w: 1.66, h: 0.66, d: 2.6, y: 1.38, z: -0.35 }, lampY: 0.88,
-    extras: { roofRails: true, sideSteps: true, cladding: true },
+    extras: { roofRails: true, sideSteps: true, cladding: true, grilleSlats: true },
   },
   // Long low saloon / estate.
   'sedan-generic': {
     lowerH: 0.56, lowerY: 0.56,
     cabin: { w: 1.54, h: 0.5, d: 2.0, y: 1.12, z: -0.35 }, lampY: 0.72,
-    extras: {},
+    extras: { slimLamps: true },
   },
 };
 
@@ -350,6 +379,13 @@ function buildCarBody(
   place(body, rbox(W + 0.02, 0.16, 0.2, mats.paint, 0.05), 0, 0.44, rearZ + 0.02);
   place(body, box(W * 0.52, 0.17, 0.05, mats.dark), 0, 0.58, frontZ + 0.01);
   place(body, box(W * 0.46, 0.03, 0.06, mats.chrome), 0, 0.68, frontZ + 0.02);
+  // Phase 1B — vertical grille slats on the SUVs / off-roader, so the
+  // grille reads as a grille at game distance, not a flat dark slab.
+  if (cfg.extras.grilleSlats) {
+    for (let i = -2; i <= 2; i++) {
+      place(body, box(0.03, 0.15, 0.03, mats.chrome), i * 0.14, 0.58, frontZ + 0.04);
+    }
+  }
   if (cfg.extras.cladding) {
     for (const side of [-1, 1]) {
       place(body, box(0.04, 0.16, L * 0.62, mats.dark), side * (halfW + 0.005), 0.42, -0.1);
@@ -377,13 +413,25 @@ function buildCarBody(
   place(body, box(W - 0.12, 0.05, 0.6, mats.paint), 0, cfg.lowerY + cfg.lowerH / 2 + 0.01, rearZ + 0.4);
 
   // Lamps: head + tail + indicators (one shared material per side).
+  // Phase 1B — headlamp shape differs per kind: round lamps on the
+  // off-roader (Thar-like), slim lamps on the saloon, swept boxes
+  // everywhere else, so the front reads differently at game distance.
   for (const side of [-1, 1]) {
     const indicator = side < 0 ? mats.indicatorLeft : mats.indicatorRight;
-    place(body, box(0.34, 0.14, 0.07, mats.headlamps), side * (halfW - 0.36), cfg.lampY, frontZ + 0.01);
+    if (cfg.extras.roundLamps) {
+      const lamp = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.07, 14), mats.headlamps);
+      lamp.rotation.x = Math.PI / 2;
+      place(body, lamp, side * (halfW - 0.36), cfg.lampY, frontZ + 0.01);
+    } else if (cfg.extras.slimLamps) {
+      place(body, box(0.42, 0.09, 0.07, mats.headlamps), side * (halfW - 0.36), cfg.lampY, frontZ + 0.01);
+    } else {
+      place(body, box(0.34, 0.14, 0.07, mats.headlamps), side * (halfW - 0.36), cfg.lampY, frontZ + 0.01);
+    }
     place(body, box(0.1, 0.09, 0.07, indicator), side * (halfW - 0.08), cfg.lampY, frontZ + 0.01);
     place(body, box(0.26, 0.2, 0.07, mats.tails), side * (halfW - 0.34), cfg.lampY - 0.02, rearZ - 0.01);
     place(body, box(0.1, 0.09, 0.07, indicator), side * (halfW - 0.08), cfg.lampY - 0.02, rearZ - 0.01);
   }
+  addWheelArches(body, dims, mats);
 
   if (opts.detailed) {
     // Mirrors.
@@ -498,6 +546,7 @@ function buildBusBody(
     place(body, box(0.2, 0.55, 0.07, mats.tails), side * (W / 2 - 0.22), 1.35, -halfL - 0.01);
     place(body, box(0.12, 0.1, 0.07, indicator), side * (W / 2 - 0.08), 1.95, -halfL - 0.01);
   }
+  addWheelArches(body, dims, mats);
   if (opts.detailed) {
     // Long mirrors on stalks.
     for (const side of [-1, 1]) {
@@ -557,6 +606,7 @@ function buildTruckBody(
     place(body, box(0.12, 0.1, 0.07, indicator), side * (W / 2 - 0.08), 1.35, -halfL - 0.01);
     place(body, box(0.04, 0.28, 0.14, mats.dark), side * (W / 2 + 0.12), 2.2, cabZ + 0.4);
   }
+  addWheelArches(body, dims, mats);
   if (opts.detailed) {
     const steering = buildSteeringWheel(mats, dims.driverSeat.x, 1.75, dims.driverSeat.z);
     body.add(steering.pivot);
@@ -732,6 +782,171 @@ export function buildVehicleBody(
     ...parts, group: root, body,
     damageLevel: 0, damageSmokePending: false,
     paintBaseline: { color: mats.paint.color.clone(), roughness: mats.paint.roughness },
+  };
+  root.userData.vehicleBodyParts = fullParts;
+  root.traverse((object) => { object.castShadow = true; });
+  return root;
+}
+
+export interface BuildImportedVehicleBodyOptions extends BuildVehicleBodyOptions {
+  /**
+   * True when the shell's wheels are part of its mesh (welded, as in
+   * the Kenney Car Kit): skip the procedural wheel set and steering
+   * wheel instead of doubling the wheels. False (default) attaches the
+   * procedural wheels at the kind's axle positions.
+   */
+  wheelsIncluded?: boolean;
+  /** Yaw correction in degrees when the model faces backwards (manifest `yawOffset`). */
+  yawOffset?: number;
+}
+
+/**
+ * Phase 1B — build a body around an imported GLB shell.
+ *
+ * The shell replaces the procedural coachwork only. Everything the game
+ * animates or drives stays procedural and stays working: wheels (unless
+ * the shell includes them), steering wheel, driver seat position, number
+ * plates (VehicleView), indicators / brake / damage writes (via the
+ * named-material lookup below, with safe fallbacks).
+ *
+ * - The template scene is cloned; geometries stay shared with the
+ *   template, but materials are cloned per view so police paint /
+ *   damage tint on one car never leaks into the others.
+ * - The shell is fitted to the kind's canonical dims (bounding box →
+ *   scale, base at y=0, centred), so collision, wheel positions and
+ *   the driver seat stay honest whatever size the download was.
+ * - Lamp / paint materials are found by name (`Headlamps`, `Tail
+ *   lamps`, `Indicator left/right`, `Clearcoat body paint`, `Tinted
+ *   reflective glass`). Unnamed models fall back to the first physical
+ *   material for paint and to fresh unattached materials for the lamps,
+ *   so the writes in VehicleView stay safe no-ops instead of crashes —
+ *   at the cost that lamps on such a model do not blink (documented in
+ *   the Phase 1B asset list).
+ * - No mergeStaticMeshes: imported geometry is already authored as one
+ *   mesh (or a few), and merging unknown geometry risks breaking it.
+ *   The triangle budget enforced at load time is what keeps the cost in
+ *   check, not a merge.
+ */
+export function buildImportedVehicleBody(
+  kind: VehicleBodyKind,
+  sourceScene: THREE.Object3D,
+  color: number,
+  opts: BuildImportedVehicleBodyOptions = {},
+): THREE.Group {
+  const dims = VEHICLE_BODY_DIMS[kind];
+  if (!dims) throw new Error(`Unknown vehicle body kind: ${String(kind)}`);
+  const detailed = opts.detailed !== false;
+  const mats = makeMaterials(color, kind === 'auto');
+  const root = new THREE.Group();
+  root.name = `vehicle-body-imported:${kind}`;
+  const body = new THREE.Group();
+  body.name = `Sprung ${kind} body (imported)`;
+  root.add(body);
+  const parts: Omit<VehicleBodyParts, 'group' | 'body' | 'damageLevel' | 'damageSmokePending' | 'paintBaseline'> = {
+    kind, dims, wheels: [], steeringWheel: null, doors: [],
+    paint: mats.paint, glass: mats.glass, headlamps: mats.headlamps,
+    tails: mats.tails, indicatorLeft: mats.indicatorLeft, indicatorRight: mats.indicatorRight,
+  };
+
+  const shell = sourceScene.clone(true);
+  shell.traverse((object) => {
+    if (object instanceof THREE.Mesh) {
+      object.material = Array.isArray(object.material)
+        ? object.material.map((material) => material.clone())
+        : object.material.clone();
+    }
+  });
+  shell.rotation.y = ((opts.yawOffset ?? 0) * Math.PI) / 180;
+  const bounds = new THREE.Box3().setFromObject(shell);
+  const size = new THREE.Vector3();
+  bounds.getSize(size);
+  const center = new THREE.Vector3();
+  bounds.getCenter(center);
+  shell.scale.set(
+    dims.width / Math.max(size.x, 0.01),
+    dims.height / Math.max(size.y, 0.01),
+    dims.length / Math.max(size.z, 0.01),
+  );
+  shell.position.set(-center.x * shell.scale.x, -bounds.min.y * shell.scale.y, -center.z * shell.scale.z);
+  body.add(shell);
+  applySharedEnvironment(shell);
+
+  let namedPaint: THREE.MeshPhysicalMaterial | undefined;
+  let namedGlass: THREE.MeshStandardMaterial | undefined;
+  let firstPhysical: THREE.MeshPhysicalMaterial | undefined;
+  shell.traverse((object) => {
+    if (!(object instanceof THREE.Mesh)) return;
+    const materials = Array.isArray(object.material) ? object.material : [object.material];
+    for (const material of materials) {
+      if (material instanceof THREE.MeshPhysicalMaterial) {
+        if (!firstPhysical) firstPhysical = material;
+        if (material.name === 'Clearcoat body paint') namedPaint = material;
+      } else if (material instanceof THREE.MeshStandardMaterial) {
+        if (material.name === 'Tinted reflective glass') namedGlass = material;
+        if (material.name === 'Headlamps') parts.headlamps = material;
+        if (material.name === 'Tail lamps') parts.tails = material;
+        if (material.name === 'Indicator left') parts.indicatorLeft = material;
+        if (material.name === 'Indicator right') parts.indicatorRight = material;
+      }
+    }
+  });
+  // Paint fallback: a named physical paint, else the first physical
+  // material, else the fresh procedural paint (unattached — police /
+  // damage writes stay safe no-ops on such a model).
+  parts.paint = namedPaint ?? firstPhysical ?? mats.paint;
+  parts.glass = namedGlass ?? mats.glass;
+
+  if (!opts.wheelsIncluded) {
+    if (kind === 'auto') {
+      const front = buildWheel(mats, dims.wheelRadius, 0.14, 1);
+      front.pivot.position.set(0, dims.wheelRadius, dims.wheelbase / 2);
+      root.add(front.pivot);
+      parts.wheels.push({ pivot: front.pivot, spin: front.spin, front: true });
+      for (const side of [-1, 1]) {
+        const rear = buildWheel(mats, dims.wheelRadius, 0.16, side);
+        rear.pivot.position.set(side * (dims.track / 2), dims.wheelRadius, -dims.wheelbase / 2);
+        root.add(rear.pivot);
+        parts.wheels.push({ pivot: rear.pivot, spin: rear.spin, front: false });
+      }
+    } else if (kind === 'bike') {
+      for (const z of [dims.wheelbase / 2, -dims.wheelbase / 2]) {
+        const wheel = buildWheel(mats, dims.wheelRadius, 0.1, 1);
+        wheel.pivot.position.set(0, dims.wheelRadius, z);
+        root.add(wheel.pivot);
+        parts.wheels.push({ pivot: wheel.pivot, spin: wheel.spin, front: z > 0 });
+      }
+    } else {
+      const halfWheelbase = dims.wheelbase / 2;
+      for (const x of [-dims.track / 2, dims.track / 2]) {
+        for (const z of [halfWheelbase, -halfWheelbase]) {
+          const wheel = buildWheel(mats, dims.wheelRadius, 0.22, Math.sign(x));
+          wheel.pivot.position.set(x, dims.wheelRadius, z);
+          root.add(wheel.pivot);
+          parts.wheels.push({ pivot: wheel.pivot, spin: wheel.spin, front: z > 0 });
+        }
+      }
+    }
+    if (detailed) {
+      if (kind === 'auto' || kind === 'bike') {
+        const pivot = new THREE.Group();
+        pivot.position.set(0, kind === 'auto' ? 1.18 : 0.95, dims.length / 2 - (kind === 'auto' ? 0.62 : 0.55));
+        const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.62, 8), mats.chrome);
+        bar.rotation.z = Math.PI / 2;
+        pivot.add(bar);
+        body.add(pivot);
+        parts.steeringWheel = pivot;
+      } else {
+        const steering = buildSteeringWheel(mats, dims.driverSeat.x, kind === 'bus' || kind === 'truck' ? 1.85 : 1.05, dims.driverSeat.z);
+        body.add(steering.pivot);
+        parts.steeringWheel = steering.spin;
+      }
+    }
+  }
+
+  const fullParts: VehicleBodyParts = {
+    ...parts, group: root, body,
+    damageLevel: 0, damageSmokePending: false,
+    paintBaseline: { color: parts.paint.color.clone(), roughness: parts.paint.roughness },
   };
   root.userData.vehicleBodyParts = fullParts;
   root.traverse((object) => { object.castShadow = true; });

@@ -8,6 +8,7 @@ import type { VehicleController } from '../vehicle/VehicleController';
 import { roads, ends } from '../world/WorldRoads';
 import { PEDESTRIAN_COUNTS, pickVariant, stepAsideAlongLine, stepAsideOnRing, idleSway } from '../world/PedestrianVariants';
 import type { QualityPreset } from '../rendering/QualityProfile';
+import { peopleLodTier } from '../vehicle/VehicleLod';
 import * as THREE from 'three';
 /** Ten distinct market adults: full clothing/hair/skin/accessory/scale/phase variants. No teal shirts — the player keeps teal. */
 const MARKET_VARIANTS:HumanVariant[]=[
@@ -143,13 +144,18 @@ export class StreetPeople {
   const exit=exits.find(q=>world.isClear(q,0.3,0,1.8,cars.map(c=>c.collider))&&this.people.every(o=>o===p||distance(o.position,q)>=0.65)&&(!player||distance(player,q)>=0.7));
   if(!exit)return false;p.position=exit;return true;
  }
- update(dt:number,world:CollisionWorld,cars:readonly VehicleController[],focus:Point,player?:Point):void {
+ update(dt:number,world:CollisionWorld,cars:readonly VehicleController[],focus:Point,player?:Point,quality:QualityPreset='balanced'):void {
   this.alert=Math.max(0,this.alert-dt);
   // Car colliders are the same for every person this frame: build once.
   const carSolids=this.carSolids;carSolids.length=0;for(const c of cars)carSolids.push(c.collider);
   for(const p of this.people){
    p.time+=dt;p.view.group.visible=distance(p.position,focus)<100;if(!p.view.group.visible){if(p.stroller)continue;if(p.civilianDriver){this.release(p);p.state='retreated';p.time=0;p.target={...p.position};}else if(p.state!=='vendor'&&this.leaveSeat(p,world,cars,player)){this.release(p);p.state='leave';p.time=0;p.target={x:-238+p.shop*8,z:-10.5};}continue;}
    const danger=cars.find(c=>c.kmh>15&&distance(c.position,p.position)<6);
+   // Phase 1B — people LOD on the same distances as vehicles; the tier
+   // only ever changes on a distance/quality crossing, so this is two
+   // scalar writes on a change and nothing otherwise.
+   const lodTier=peopleLodTier(distance(p.position,focus),quality);
+   if(p.view.lod!==lodTier)p.view.setLod(lodTier);
    // A stroller mid-crossing never diverts: they hurry straight across
    // instead (see the movement pace below). A fleeing stroller stays on
    // their own pavement — never across the carriageway to the north side.

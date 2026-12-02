@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { environmentTexture } from './ProceduralTextures';
+import { buildSkyEnvironmentTarget } from './VehicleEnvironment';
 import { QUALITY } from './QualityProfile';
 import type { QualityPreset } from './QualityProfile';
 import type { Point } from '../core/math';
@@ -147,6 +147,7 @@ export class DaylightRig {
   private focus: Point = { x: 0, z: 0 };
   private hemisphere: THREE.HemisphereLight;
   private scene: THREE.Scene;
+  private renderer: THREE.WebGLRenderer;
   private environment: THREE.WebGLRenderTarget;
   private shadowTargets = new Map<QualityPreset, THREE.RenderTarget>();
   /**
@@ -162,12 +163,14 @@ export class DaylightRig {
   private glowMaterials = new Map<THREE.MeshStandardMaterial, { kind: GlowKind; base: number }>();
   constructor(scene: THREE.Scene, renderer: THREE.WebGLRenderer) {
     this.scene = scene;
+    this.renderer = renderer;
     scene.background = new THREE.Color(0xc9d8db);
     scene.fog = new THREE.FogExp2(0xc9d8db, 0.0022);
-    // Pre-filter once with an explicit owner, then free generator scratch data.
-    // No renderer-private PMREM lifetime or lazy first-drive allocations.
-    const source = environmentTexture(), pmrem = new THREE.PMREMGenerator(renderer);
-    this.environment = pmrem.fromEquirectangular(source); pmrem.dispose(); source.dispose();
+    // Phase 1B — the shared env map is PMREM'd from the procedural sky
+    // (not a fixed morning gradient), so paint/glass reflections follow
+    // the time of day. Regenerated only on preset change; see
+    // refreshEnvironment / setTimeOfDay.
+    this.environment = buildSkyEnvironmentTarget(renderer, 'morning');
     scene.environment = this.environment.texture; scene.environmentIntensity = 0.8;
     this.hemisphere = new THREE.HemisphereLight(0xd6e9ff, 0x726952, 1.6);
     scene.add(this.hemisphere);
@@ -204,6 +207,7 @@ export class DaylightRig {
   }
   /** Switch the time-of-day preset. Default is 'morning' (the original look). */
   setTimeOfDay(preset: TimeOfDayPreset): void {
+    const presetChanged = preset !== this.timeOfDay;
     this.timeOfDay = preset;
     const values = TIME_OF_DAY[preset];
     this.offset.set(...values.sunOffset);
@@ -231,6 +235,21 @@ export class DaylightRig {
           : signEmissiveIntensity(base, values.signGlow);
     });
     this.update(this.focus);
+    // Phase 1B — the shared env map follows the sky: regenerate it only
+    // when the preset actually changes, never per frame.
+    if (presetChanged) this.refreshEnvironment();
+  }
+  /**
+   * Phase 1B — regenerate the single shared environment map from the
+   * active preset's sky and swap it in, disposing the previous target.
+   * One shared map, not one per vehicle; called only on preset change.
+   */
+  refreshEnvironment(): void {
+    const next = buildSkyEnvironmentTarget(this.renderer, this.timeOfDay);
+    const previous = this.environment;
+    this.environment = next;
+    this.scene.environment = next.texture;
+    previous.dispose();
   }
   get currentTimeOfDay(): TimeOfDayPreset { return this.timeOfDay; }
   /** True when the active preset wants the player headlights on (dusk, night). */

@@ -5,6 +5,8 @@ import type { Point } from '../core/math';
 import type { CollisionWorld, Solid } from '../core/CollisionWorld';
 import type { VehicleController } from '../vehicle/VehicleController';
 import type { PopulationSpec } from '../world/ClusterData';
+import type { QualityPreset } from '../rendering/QualityProfile';
+import { peopleLodTier } from '../vehicle/VehicleLod';
 import * as THREE from 'three';
 
 /** Config-driven local population for one cluster. Same state machine shape
@@ -55,12 +57,15 @@ export class LocalPopulation {
     const exit = exits.find(q => world.isClear(q, 0.3, 0, 1.8, cars.map(c => c.collider)) && this.people.every(o => o === p || distance(o.position, q) >= 0.65) && (!player || distance(player, q) >= 0.7));
     if (!exit) return false; p.position = exit; return true;
   }
-  update(dt: number, world: CollisionWorld, cars: readonly VehicleController[], focus: Point, player?: Point): void {
+  update(dt: number, world: CollisionWorld, cars: readonly VehicleController[], focus: Point, player?: Point, quality: QualityPreset = 'balanced'): void {
     // Car colliders are the same for every person this frame: build once.
     const carSolids = this.carSolids; carSolids.length = 0; for (const c of cars) carSolids.push(c.collider);
     for (const p of this.people) {
       p.time += dt; p.view.group.visible = distance(p.position, focus) < 100;
       if (!p.view.group.visible) { if (p.state !== 'vendor' && this.leaveSeat(p, world, cars, player)) { this.release(p); p.state = 'leave'; p.time = 0; p.target = this.spec.leaveTarget(p.shop); } continue; }
+      // Phase 1B — people LOD on the same distances as vehicles.
+      const lodTier = peopleLodTier(distance(p.position, focus), quality);
+      if (p.view.lod !== lodTier) p.view.setLod(lodTier);
       const danger = cars.find(c => c.kmh > 15 && distance(c.position, p.position) < 6);
       if (danger && p.state !== 'vendor' && p.state !== 'flee' && p.state !== 'react' && this.leaveSeat(p, world, cars, player)) {
         this.release(p); p.state = 'react'; p.time = 0;

@@ -1,6 +1,8 @@
 import './style.css';
-import { loadPeople } from './people/HumanoidView';
+import { loadPeople, installMixamoClips } from './people/HumanoidView';
 import type { PeopleLoadProgress } from './people/HumanoidView';
+import { loadMixamoClips } from './people/MixamoClips';
+import { loadVehicleModels } from './vehicle/VehicleModelLoader';
 import { CharacterAssetError } from './people/CharacterAsset';
 import { Game } from './core/Game';
 
@@ -74,6 +76,21 @@ function renderBootProgress(progress: PeopleLoadProgress, cityReady: boolean): v
 /** Download progress for the GLB (real bytes from the loader). `cityReady` flips once the Game is constructed; the overlay keeps showing GLB progress either way. */
 let cityReady = false;
 let lastPeopleProgress: PeopleLoadProgress = { state: 'pending', loaded: 0, total: 0, percent: null };
+
+/**
+ * Phase 1B — optional assets, loaded in the background like the people
+ * GLB. Both are no-ops until Deep uploads files: no vehicle manifest
+ * (or no enabled entries) means every car stays procedural, and no
+ * Mixamo manifest (or no enabled clips) means every walk/run/idle stays
+ * Quaternius. Failures are swallowed on purpose — absence is the normal
+ * state, and neither loader ever rejects for a missing file.
+ */
+loadVehicleModels().catch(() => undefined);
+loadMixamoClips()
+  .then((result) => {
+    if (result.loaded.length) installMixamoClips(result.loaded);
+  })
+  .catch(() => undefined);
 loadPeople(
   (progress) => { lastPeopleProgress = progress; renderBootProgress(progress, cityReady); },
 ).then(() => {

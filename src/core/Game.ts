@@ -75,7 +75,7 @@ export class Game {
   private traffic = new TrafficSystem(12, { mixed: true });
   private story = new StoryMission();
   private playerView = new PlayerView();
-  private fleetViews = VEHICLE_SPECS.map((spec, i) => new VehicleView(spec, `DL 1C AB ${4092 + i}`));
+  private fleetViews = VEHICLE_SPECS.map((spec, i) => new VehicleView(spec, `DL 1C AB ${4092 + i}`, { allowImported: false }));
   private trafficViews = this.traffic.cars.map((car, i) => new VehicleView(car.spec, `DL 2C CD ${1200 + i}`));
   private world: CollisionWorld;
   private district: DistrictView;
@@ -170,7 +170,7 @@ export class Game {
     this.market=new MarketView(this.scene);this.people=new StreetPeople(this.scene, resolvedQuality(this.settings));
     this.clusters=new ClusterView(this.scene);this.populations=CLUSTERS.map(c=>new LocalPopulation(this.scene,c.population,c.id));
     motorPoolBays.forEach((bay,i)=>{this.fleet[i+1].position={x:bay.x,z:bay.z};this.fleet[i+1].yaw=bay.yaw;});
-    const civilian=new VehicleController(VEHICLE_SPECS[0]);civilian.position={x:-182,z:12.5};civilian.yaw=Math.PI/2;civilian.occupant=`driver-${civilian.id}`;this.fleet.push(civilian);this.fleetViews.push(new VehicleView(civilian.spec,'DL 4C LM 5831'));
+    const civilian=new VehicleController(VEHICLE_SPECS[0]);civilian.position={x:-182,z:12.5};civilian.yaw=Math.PI/2;civilian.occupant=`driver-${civilian.id}`;this.fleet.push(civilian);this.fleetViews.push(new VehicleView(civilian.spec,'DL 4C LM 5831',{allowImported:false}));
     this.cars = [...this.fleet, ...this.traffic.cars];
     this.scene.add(this.playerView.group, ...this.fleetViews.map(v => v.group), ...this.trafficViews.map(v => v.group));
     // Phase 1 — collect the vehicle lamp materials once (named materials on
@@ -442,7 +442,7 @@ export class Game {
     // Retain the scene under menus. No GPU work competes with phone scrolling.
     if (!this.started || this.paused || this.phone) return;
     if(this.photoMode){this.framePhoto();return;}
-    if(this.modal){this.people.update(dt,this.world,this.cars,this.player.position,this.player.position);this.populations.forEach(p=>p.update(dt,this.world,this.cars,this.player.position,this.player.position));this.updateViews(dt);this.renderer.render(this.scene,this.camera.camera);return;}
+    if(this.modal){this.people.update(dt,this.world,this.cars,this.player.position,this.player.position,this.autoQualityTier ?? resolvedQuality(this.settings));this.populations.forEach(p=>p.update(dt,this.world,this.cars,this.player.position,this.player.position,this.autoQualityTier ?? resolvedQuality(this.settings)));this.updateViews(dt);this.renderer.render(this.scene,this.camera.camera);return;}
     this.metrics.add(frameMs);
     // Phase 1 — the clock runs while playing (never while paused, phoned
     // or in a menu: the loop returns early there). A preset-band change
@@ -481,8 +481,8 @@ export class Game {
       }
       this.accumulator -= step;
     }
-    this.people.update(dt,this.world,this.cars,this.car.driving?this.car.position:this.player.position,this.car.driving?undefined:this.player.position);
-    this.populations.forEach(p=>p.update(dt,this.world,this.cars,this.car.driving?this.car.position:this.player.position,this.car.driving?undefined:this.player.position));
+    this.people.update(dt,this.world,this.cars,this.car.driving?this.car.position:this.player.position,this.car.driving?undefined:this.player.position,this.autoQualityTier ?? resolvedQuality(this.settings));
+    this.populations.forEach(p=>p.update(dt,this.world,this.cars,this.car.driving?this.car.position:this.player.position,this.car.driving?undefined:this.player.position,this.autoQualityTier ?? resolvedQuality(this.settings)));
     this.updateCircuit();
     this.updateViews(dt); this.renderer.render(this.scene, this.camera.camera);
     this.uiElapsed += dt;

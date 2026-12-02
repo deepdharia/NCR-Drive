@@ -3,6 +3,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import type { GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import { clone } from 'three/addons/utils/SkeletonUtils.js';
 import { CHARACTER_URL, CharacterAssetError, validateCharacter } from './CharacterAsset';
+import type { LodTier as PeopleLodTier } from '../vehicle/VehicleLod';
 export const PEDESTRIAN_FLOOR_OFFSET=0.045; // Sole -0.01 m meets the 0.035 m pavement.
 
 /**
@@ -48,6 +49,10 @@ const progressListeners = new Set<PeopleProgressListener>();
 const readyListeners = new Set<() => void>();
 /** Views built while the template was missing; upgraded on install. */
 const pendingViews = new Set<HumanoidView>();
+/** Every live view, for Mixamo override upgrades (dispose removes them). */
+const liveViews = new Set<HumanoidView>();
+/** Installed Mixamo overrides by action name (walk/run/idle). */
+const mixamoOverrides = new Map<string, THREE.AnimationClip>();
 
 /** Download percent, or null when the server sent no total (indeterminate). */
 export function peopleLoadPercent(loaded: number, total: number): number | null {
@@ -123,6 +128,34 @@ export function installPeopleTemplate(gltf: GLTF): void {
   readyListeners.clear();
 }
 
+/**
+ * Phase 1B — install retargeted Mixamo clips as overrides for
+ * walk/run/idle. Views built afterwards pick them up in buildRig; live
+ * views swap in place. Returns the actions actually installed. The
+ * Quaternius clips stay the fallback for every action not overridden.
+ */
+export function installMixamoClips(clips: readonly { action: string; clip: THREE.AnimationClip }[]): string[] {
+  const installed: string[] = [];
+  for (const { action, clip } of clips) {
+    mixamoOverrides.set(action, clip);
+    installed.push(action);
+  }
+  for (const view of [...liveViews]) {
+    for (const action of installed) view.applyMixamoOverride(action);
+  }
+  return installed;
+}
+
+/** Installed Mixamo override for an action, if any. */
+export function mixamoOverrideFor(action: string): THREE.AnimationClip | undefined {
+  return mixamoOverrides.get(action);
+}
+
+/** Test-only: drop installed Mixamo overrides. */
+export function resetMixamoOverridesForTest(): void {
+  mixamoOverrides.clear();
+}
+
 /** Test-only: drop the installed template so a fresh placeholder path can be exercised in-process. Views built before the reset keep their rigs; views built after it are placeholders until the next install. */
 export function resetPeopleLoadForTest(): void {
   template = undefined;
@@ -156,6 +189,8 @@ export class HumanoidView {
  readonly group=new THREE.Group(); private variant:HumanVariant; private mixer:THREE.AnimationMixer|undefined; private actions=new Map<string,THREE.AnimationAction>(); private current='';
  private cup:THREE.Mesh|undefined; private phone:THREE.Mesh|undefined; private cigarette:THREE.Mesh|undefined; private smoke:THREE.InstancedMesh|undefined; private time=0; private phase=0;
  private placeholder:THREE.Group|undefined; private placeholderParts:{geometry:THREE.BufferGeometry;material:THREE.Material}[]=[];
+ /** Phase 1B — people LOD tier + mixer-step accumulator (see setLod). */
+ private lodTier:PeopleLodTier='near'; private lodAccum=0;
  constructor(variant:HumanVariant|number=PLAYER_VARIANT){
   const v=resolveVariant(variant); this.variant=v; this.phase=v.phase??0;
   this.group.scale.setScalar(v.scale??1);
@@ -163,9 +198,41 @@ export class HumanoidView {
   // the template installs — the game never waits on the download.
   if(template) this.buildRig(v);
   else { this.buildPlaceholder(v); pendingViews.add(this); }
+  liveViews.add(this);
  }
  /** True once the GLB rig is installed (immediately, or after the background load swaps the placeholder in). */
  get ready(): boolean { return this.mixer !== undefined; }
+ /** Current people LOD tier (near / mid / far), set by setLod. */
+ get lod(): PeopleLodTier { return this.lodTier; }
+ /**
+  * Phase 1B — people LOD. Near animates every frame; mid/far step the
+  * mixer at 1/2 and 1/4 rate with accumulated time, so motion stays
+  * time-correct while the per-frame bone cost drops. Safe on placeholder
+  * views (no mixer yet): the tier is stored and applies once the rig lands.
+  */
+ setLod(tier: PeopleLodTier): void {
+  this.lodTier = tier;
+  if (tier === 'near') this.lodAccum = 0;
+ }
+ /** Swap one action to its installed Mixamo override, if any. No-op without a rig or an override for this action. */
+ applyMixamoOverride(action: string): boolean {
+  const override = mixamoOverrides.get(action);
+  if (!override || !this.mixer) return false;
+  const old = this.actions.get(action);
+  const wasCurrent = this.current === action;
+  if (old) {
+    old.stop();
+    this.mixer.uncacheClip(old.getClip());
+  }
+  const next = this.mixer.clipAction(override);
+  if (['sit_down', 'stand', 'enter', 'exit', 'takeover'].includes(action)) {
+    next.setLoop(THREE.LoopOnce, 1);
+    next.clampWhenFinished = true;
+  }
+  this.actions.set(action, next);
+  if (wasCurrent) this.current = '';
+  return true;
+ }
  /** Swap the placeholder figure for the real GLB rig. Called automatically when the background load finishes; a no-op if the rig is already installed or the template still hasn't arrived. */
  upgradeToRig(): void {
   if(this.mixer||!template) return;
@@ -204,6 +271,10 @@ export class HumanoidView {
   if(v.accessory==='cap'){const head=model.getObjectByName('Head');if(head){const cap=new THREE.Mesh(capGeo,capMaterials[0]);cap.scale.set(1,0.72,1.05);cap.position.set(0,0.055,0.005);const brim=new THREE.Mesh(capBrimGeo,capMaterials[0]);brim.scale.set(1,1,1.25);brim.position.set(0,0.012,0.075);head.add(cap,brim);}}
   if(v.accessory==='bag'){const spine=model.getObjectByName('spine_02');if(spine){const bag=new THREE.Mesh(bagGeo,bagMaterials[0]);bag.position.set(0.17,-0.28,0.04);bag.rotation.z=0.08;const strap=new THREE.Mesh(bagStrapGeo,bagMaterials[1]);strap.position.set(0.07,0.02,-0.02);strap.rotation.z=0.9;spine.add(bag,strap);}}
   clips.forEach(c=>{const action=this.mixer!.clipAction(c);if(['sit_down','stand','enter','exit','takeover'].includes(c.name)){action.setLoop(THREE.LoopOnce,1);action.clampWhenFinished=true;}this.actions.set(c.name,action);});const handover=clips.find(c=>c.name==='talk')!.clone();handover.name='handover';this.actions.set('handover',this.mixer.clipAction(handover));
+  // Phase 1B — Mixamo overrides installed before this rig was built
+  // replace the matching Quaternius actions here; later installs upgrade
+  // live views through applyMixamoOverride.
+  for (const action of mixamoOverrides.keys()) this.applyMixamoOverride(action);
   this.cup=new THREE.Mesh(new THREE.CylinderGeometry(0.038,0.03,0.095,10),new THREE.MeshStandardMaterial({color:0xe9dfc2,roughness:0.9}));
   const tea=new THREE.Mesh(new THREE.CylinderGeometry(0.032,0.032,0.004,10),new THREE.MeshStandardMaterial({color:0x68422a,roughness:0.7}));tea.position.y=0.048;this.cup.add(tea);
   this.phone=new THREE.Mesh(new THREE.BoxGeometry(0.065,0.115,0.012),new THREE.MeshStandardMaterial({color:0x1e343b,emissive:0x427c8a,emissiveIntensity:0.3}));
@@ -221,7 +292,20 @@ export class HumanoidView {
   action.timeScale=animation==='walk'?Math.max(0.5,speed/1.6):animation==='run'||animation==='flee'?Math.max(0.7,speed/3.4):1;
   if(this.cup) this.cup.visible=animation==='drink'||animation==='sit_drink'||animation==='handover';
   if(this.phone) this.phone.visible=animation==='pay';
-  this.mixer.update(dt);
+  // Phase 1B — LOD-stepped mixer: near animates every frame; mid steps
+  // at half rate and far at quarter rate with accumulated time, so the
+  // motion stays in sync with the body's movement while the bone-matrix
+  // cost drops for distant pedestrians.
+  if (this.lodTier === 'near') {
+    this.mixer.update(dt);
+  } else {
+    this.lodAccum += dt;
+    const step = this.lodTier === 'mid' ? 2 / 60 : 4 / 60;
+    if (this.lodAccum >= step) {
+      this.mixer.update(this.lodAccum);
+      this.lodAccum = 0;
+    }
+  }
   const smoking=animation==='smoke'||animation==='sit_smoke';
   if(this.cigarette) this.cigarette.visible=smoking;
   if(this.smoke) this.smoke.visible=smoking;
@@ -229,6 +313,7 @@ export class HumanoidView {
  }
  dispose():void {
   pendingViews.delete(this);
+  liveViews.delete(this);
   this.disposePlaceholder();
   this.mixer?.stopAllAction();
   if(this.mixer) this.mixer.uncacheRoot(this.mixer.getRoot());
