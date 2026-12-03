@@ -29,6 +29,7 @@ import type { WantedStatus } from '../systems/WantedSystem';
 import { formatClock, presetForMinutes } from '../systems/GameClock';
 import type { MissionFramework, MissionResult } from '../systems/MissionFramework';
 import { DELIVERY_BOY_CHAIN, FIRST_CAR_NAME } from '../systems/DeliveryBoyChain';
+import { ACT2_CHAINS, nextAct2Offered, act2LockReason } from '../systems/Act2Chains';
 
 /** HUD glyph per time-of-day preset. */
 export const TIME_OF_DAY_GLYPHS: Record<TimeOfDayPreset, string> = { morning: '☀', evening: '◐', dusk: '◐', night: '☾' };
@@ -47,7 +48,7 @@ function speedoDial(): string {
   return `<svg viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="48" class="speedo-face"/>${ticks}<line class="speedo-needle" x1="50" y1="50" x2="50" y2="17" transform="rotate(-120 50 50)"/><circle cx="50" cy="50" r="4" class="speedo-hub"/></svg>`;
 }
 
-interface UIActions { journey:()=>void; start:()=>void; phone:()=>void; phoneTab:(tab:PhoneTab)=>void; pause:()=>void; interact:()=>void; accept:()=>void; story:()=>void; cancelStory:()=>void; deliveryBoy:()=>void; downloadCard:()=>void; dismissResult:()=>void; quality:()=>void; timeOfDay:()=>void; recover:()=>void; sensitivity:(kind:'steeringSensitivity'|'cameraSensitivity',value:number)=>void; buy:()=>void; pay:()=>void; closeShop:()=>void; supply:()=>void; cancelSupply:()=>void; receive:()=>void; receiveGoods:()=>void; cancelGoods:()=>void; exitPhoto:()=>void; audio:()=>void; volume:(value:number)=>void; musicVolume:(value:number)=>void; waypoint:(point:Point)=>void; clearWaypoint:()=>void;
+interface UIActions { journey:()=>void; start:()=>void; phone:()=>void; phoneTab:(tab:PhoneTab)=>void; pause:()=>void; interact:()=>void; accept:()=>void; story:()=>void; cancelStory:()=>void; deliveryBoy:()=>void; act2:()=>void; downloadCard:()=>void; dismissResult:()=>void; quality:()=>void; timeOfDay:()=>void; recover:()=>void; sensitivity:(kind:'steeringSensitivity'|'cameraSensitivity',value:number)=>void; buy:()=>void; pay:()=>void; closeShop:()=>void; supply:()=>void; cancelSupply:()=>void; receive:()=>void; receiveGoods:()=>void; cancelGoods:()=>void; exitPhoto:()=>void; audio:()=>void; volume:(value:number)=>void; musicVolume:(value:number)=>void; waypoint:(point:Point)=>void; clearWaypoint:()=>void;
   /** Phase 3 — taxi job loop, garage, goods extra. */
   taxiAccept:()=>void; taxiCancel:()=>void; garageBuy:(carId:string)=>void; garageSelect:(carId:string)=>void; garageUpgrade:(carId:string,kind:'engine'|'handling')=>void; garageRoute:(carId:string)=>void; goodsExtraAccept:()=>void; goodsExtraDecline:()=>void }
 
@@ -104,6 +105,7 @@ export class GameUI {
           <div class="phone-panel" data-phone-panel="missions">
           <div class="app-heading"><span>↗ Missions</span><small>DELIVERY BOY · ACT 1</small></div><ul class="phone-mission-list" data-phone-missions></ul>
           <div class="app-heading"><span>↗ Delivery Boy</span><small>CHAIN 1 · 8 MISSIONS</small></div><article class="activity-card"><h3>Delivery Boy · Act 1</h3><p data-delivery-boy>Open DelhiOS to see the next delivery.</p><button class="primary" data-action="deliveryBoy">Accept next delivery →</button></article>
+          <div class="app-heading"><span>↗ Act 2 · Party & Shaadi</span><small>CHAINS 2–4 · PARTY · BEER RUN · SHAADI</small></div><article class="activity-card"><h3>Party Night · Act 2</h3><p data-act2>Open DelhiOS to see the next Act 2 mission.</p><button class="primary" data-action="act2">Accept next Act 2 mission →</button></article>
           <div class="app-heading"><span>↗ Goods delivery</span><small>LOCAL JOBS</small></div><article class="activity-card"><h3 data-goods-title>No goods job yet</h3><p data-goods-status>Accept a prepared order at a cluster shop — flowers or cake — and hand it over at the destination counter.</p><button class="primary" data-action="receiveGoods" hidden>Confirm handover</button><button class="cancel-job" data-action="cancelGoods" hidden>Cancel goods delivery</button><button class="primary" data-action="goodsExtraAccept" hidden>Take the extra · +₹150</button><button class="cancel-job" data-action="goodsExtraDecline" hidden>Skip the extra</button></article>
           <div class="app-heading"><span>↗ Taxi</span><small>OPTIONAL JOB · NEVER FORCED</small></div><article class="activity-card"><h3>Taxi · Delhi Cabs</h3><p data-taxi-status>Pick up passengers, drop them off, earn steady money. One job at a time — take it when you want, ignore it when you don't.</p><button class="primary" data-action="taxiAccept">Accept taxi job →</button><button class="cancel-job" data-action="taxiCancel" hidden>Cancel taxi job</button></article>
           <div class="app-heading"><span>↗ City Stories</span><small>CHAPTER 01</small></div><article class="activity-card"><span class="story-tag" data-story-name>KABIR’S EVENING RUN</span><h3 data-story-description>One evening. Three stops.</h3><p data-story-status>Collect paperwork, cross the circle and finish a handover on foot. 4 minutes · ₹1,200.</p><button class="primary" data-action="story">Start chapter →</button><p>Kabir’s Regional Dispatch: Delhi pickup → Gurugram delivery. 12 minutes · ₹2,400. All three regions remain open for exploration.</p><button class="cancel-job" data-action="journey">Start regional dispatch →</button><button class="cancel-job" data-action="cancelStory" hidden>Abandon chapter</button></article>
@@ -144,6 +146,7 @@ export class GameUI {
         case 'story': actions.story(); break;
         case 'cancelStory': actions.cancelStory(); break;
         case 'deliveryBoy': actions.deliveryBoy(); break;
+        case 'act2': actions.act2(); break;
         case 'downloadCard': actions.downloadCard(); break;
         case 'dismissResult': actions.dismissResult(); break;
         case 'buy': actions.buy(); break;
@@ -310,6 +313,22 @@ export class GameUI {
     const deliveryButton = this.element<HTMLButtonElement>('[data-action="deliveryBoy"]');
     deliveryButton.disabled = !!fwActive || !nextDelivery || busy;
     this.text('[data-action="deliveryBoy"]', chainDone ? 'Chain complete ✓' : fwActive ? 'Delivery in progress' : 'Accept next delivery →');
+    // Phase 4 — Act 2 card: next offered across Party → Beer Run →
+    // Shaadi in story order, the lock reason while Act 1 is unfinished,
+    // or the Act 2 done line. Same button pattern as Delivery Boy.
+    const nextAct2 = framework ? nextAct2Offered(framework) : undefined;
+    const act2Done = framework ? ACT2_CHAINS.every(c => framework.isChainComplete(c)) : false;
+    const act2Active = !!fwActive && (ACT2_CHAINS as readonly string[]).includes(fwActive.chain);
+    this.text('[data-act2]', fwActive && act2Active
+      ? `${fwActive.title} · ${framework!.activeObjective?.title ?? ''} · ${Math.ceil(framework!.activeRemaining)}s left`
+      : act2Done
+        ? 'Act 2 complete — you drove the baraat! Replay any mission for stars.'
+        : nextAct2
+          ? `${nextAct2.def.title} · ${nextAct2.def.giver} · ₹${nextAct2.def.baseReward} · ${Math.ceil(nextAct2.def.timeLimitSeconds / 60)} min`
+          : (framework ? act2LockReason(framework) : undefined) ?? 'No Act 2 missions right now.');
+    const act2Button = this.element<HTMLButtonElement>('[data-action="act2"]');
+    act2Button.disabled = !!fwActive || !nextAct2 || busy;
+    this.text('[data-action="act2"]', act2Done ? 'Act 2 complete ✓' : act2Active ? 'Act 2 mission in progress' : 'Accept next Act 2 mission →');
     this.text('[data-story-status]',story.active?`${story.index+1}/${story.steps.length} · ${story.step.title} · ${Math.ceil(story.remaining)}s remaining`:'Collect paperwork, cross the circle and finish on foot. 4 minutes · ₹1,200.');
     if(waypoint)this.text('[data-distance]',withVia(`${metres} m · Waypoint · Tap the map to move it`));
     this.element('[data-action="clearWaypoint"]').hidden=!waypoint;

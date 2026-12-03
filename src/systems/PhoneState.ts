@@ -33,13 +33,20 @@ export interface PhoneContact {
 /**
  * Placeholder contacts (v1 shell). Names are people the game already
  * knows: Kabir runs the story dispatch, Asha runs Neem Chai. The cold
- * store is a business contact, not a person. Real call/text content
- * arrives with the Phase 2 mission framework.
+ * store is a business contact, not a person. Phase 2 added real
+ * call/text content through the mission framework; Phase 4 adds the
+ * Act 2 callers — Rohan, Arjun and Sameer (the Party Night crew) and
+ * Ayaan (the groom) — whose calls are the Party / Beer Run / Shaadi
+ * briefings.
  */
 export const PHONE_CONTACTS: readonly PhoneContact[] = [
   { name: 'Kabir', role: 'Dispatch · Evening Run', note: 'Calls when a delivery needs a driver.' },
   { name: 'Asha', role: 'Neem Chai · Market Lane', note: 'Chai, gossip, and the odd favour.' },
   { name: 'Delhi Cold Store', role: 'Supply jobs', note: 'Fruit crates in, cold drinks out.' },
+  { name: 'Rohan', role: 'Friend · Connaught Place', note: 'Calls when the crew needs a driver — first pickup, always CP.' },
+  { name: 'Arjun', role: 'Friend · Gurugram', note: 'Lives by IFFCO Chowk. Never on time, always hungry.' },
+  { name: 'Sameer', role: 'Friend · Noida', note: 'Sector 18. Brings the playlist, forgets the snacks.' },
+  { name: 'Ayaan', role: 'The groom · Getting married Saturday', note: 'You are driving the baraat. Do not be late.' },
 ];
 
 export function isPhoneTab(value: unknown): value is PhoneTab {

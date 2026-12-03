@@ -6,7 +6,9 @@ import type { Point } from '../core/math';
 import type { CollisionWorld, Solid } from '../core/CollisionWorld';
 import type { VehicleController } from '../vehicle/VehicleController';
 import { roads, ends } from '../world/WorldRoads';
-import { PEDESTRIAN_COUNTS, pickVariant, stepAsideAlongLine, stepAsideOnRing, idleSway } from '../world/PedestrianVariants';
+import { PEDESTRIAN_COUNTS, PEDESTRIAN_VARIANTS, pickVariant, stepAsideAlongLine, stepAsideOnRing, idleSway } from '../world/PedestrianVariants';
+import type { BaraatSlot } from '../systems/BaraatCrowd';
+import { BARAAT_DANCER_SPEED } from '../systems/BaraatCrowd';
 import type { QualityPreset } from '../rendering/QualityProfile';
 import { peopleLodTier } from '../vehicle/VehicleLod';
 import * as THREE from 'three';
@@ -23,7 +25,7 @@ const MARKET_VARIANTS:HumanVariant[]=[
  {shirt:0x6b4a7a,trousers:0x2e2e38,shoes:0x1f1c1a,skin:0xb08a68,hair:0x241c16,scale:1.01,accessory:'none',phase:1.1},
  {shirt:0xe4e0d4,trousers:0x5a4632,shoes:0x4a3220,skin:0x8f5f3e,hair:0x1a1512,scale:0.99,accessory:'none',phase:1.5},
 ];
-type State='walk'|'wait'|'order'|'seat'|'drink'|'leave'|'react'|'flee'|'vendor'|'retreated'|'stroll'|'waitCross'|'cross'|'pause';
+type State='walk'|'wait'|'order'|'seat'|'drink'|'leave'|'react'|'flee'|'vendor'|'retreated'|'stroll'|'waitCross'|'cross'|'pause'|'dance';
 interface Person {id:string;position:Point;view:HumanoidView;state:State;time:number;shop:number;target:Point;speed:number;yaw:number;seat?:string;waypoints:Point[];blocked:number;action?:string;actionTime?:number;civilianDriver?:boolean;stroller:boolean;side:'north'|'south';trips:number;
 /** Cached numeric id suffix: the old code ran `p.id.match(/\d+$/)` twice
  * per person per frame (side + idle-sway phase). Computed once at creation. */
@@ -33,8 +35,14 @@ num:number;
 colliderSolid:Solid;
 /** Phase 4: which footpath network this stroller belongs to. 'market' is
  * the original Market Lane pair of pavements; 'cp-ring' loops the Inner
- * Circle footpath; 'mg-road' walks the two MG Road pavements. */
-area:'market'|'cp-ring'|'mg-road'|'noida';
+ * Circle footpath; 'mg-road' walks the two MG Road pavements. 'baraat'
+ * is the Shaadi procession crowd (see spawnBaraat): dancers who hold at
+ * their assembly slot until the anchor (the car) is near, then walk
+ * beside it at BARAAT_DANCER_SPEED and dance when they catch up. */
+area:'market'|'cp-ring'|'mg-road'|'noida'|'baraat';
+/** Baraat dancers: their offset from the procession anchor and the
+ * assembly slot they hold at while the anchor is out of range. */
+baraatOffset?:Point;baraatHome?:Point;
 /** Line-area strollers: their own pavement segment (a → b), the zebra
  * centre, and the crossing mouth on their side / the far side. */
 route?:{a:Point;b:Point};routeOther?:{a:Point;b:Point};cross?:Point;mouth?:Point;mouthOther?:Point;
@@ -133,6 +141,39 @@ export class StreetPeople {
   * per avoidance angle (7× per moving person before). */
  private carSolids:Solid[]=[];
  private motionScratch:Point={x:0,z:0};
+ /** Phase 4 — baraat procession anchor (the car, while sh-02 is active
+  * and the car is near the assembly). Null means the dancers hold at
+  * their assembly slots and dance there. Set per frame by the Game. */
+ private baraatAnchor:Point|null=null;
+ /** Phase 4 — spawn the baraat crowd for sh-02 from precomputed slots
+  * (see BaraatCrowd.planBaraatCrowd). Same construction shape as
+  * displace(): one HumanoidView per dancer over the shared geometry,
+  * reusing the 8 existing pedestrian variants — no new mesh, texture or
+  * animation. Any previous crowd is cleared first. */
+ spawnBaraat(slots:readonly BaraatSlot[]):void{
+  this.clearBaraat();
+  for(let i=0;i<slots.length;i++){
+   const slot=slots[i];
+   const view=new HumanoidView({...PEDESTRIAN_VARIANTS[slot.variantIndex%PEDESTRIAN_VARIANTS.length],phase:slot.phase});
+   this.group.add(view.group);view.group.position.set(slot.home.x,PEDESTRIAN_FLOOR_OFFSET,slot.home.z);view.update(0.2,'idle');
+   this.people.push({id:`baraat-dancer-${i}`,position:{...slot.home},view,state:'dance',time:0,shop:0,target:{...slot.home},speed:0,yaw:0,waypoints:[],blocked:0,stroller:true,side:'north',trips:0,area:'baraat',num:i,colliderSolid:{x:slot.home.x,z:slot.home.z,width:0.6,depth:0.6,height:1.75,yaw:0},baraatOffset:{...slot.offset},baraatHome:{...slot.home}});
+  }
+ }
+ /** Phase 4 — remove the baraat crowd (mission done, failed or
+  * cancelled). Views are disposed and removed from the group; the
+  * anchor is cleared so a later spawn starts from a clean state. */
+ clearBaraat():void{
+  for(let i=this.people.length-1;i>=0;i--){
+   const p=this.people[i];
+   if(p.area!=='baraat')continue;
+   this.group.remove(p.view.group);p.view.dispose();this.people.splice(i,1);
+  }
+  this.baraatAnchor=null;
+ }
+ /** Phase 4 — set the procession anchor (the car) or null to hold the
+  * dancers at their assembly slots. The point is copied: the caller
+  * may reuse its own object. */
+ setBaraatAnchor(anchor:Point|null):void{this.baraatAnchor=anchor?{...anchor}:null;}
  displace(id:string,point:Point,target:Point={x:point.x-3,z:point.z}):void {
   if(this.people.some(p=>p.id===id))return;
   const view=new HumanoidView(DRIVER_VARIANT);this.group.add(view.group);this.people.push({id,position:{...point},view,state:'flee',time:0,shop:0,target:{...target},civilianDriver:true,speed:0,yaw:0,waypoints:[],blocked:0,stroller:false,side:'north',trips:0,area:'market',num:Number(id.match(/\d+$/)?.[0]??0),colliderSolid:{x:point.x,z:point.z,width:0.6,depth:0.6,height:1.75,yaw:0}});this.alert=8;
@@ -186,7 +227,7 @@ export class StreetPeople {
      // Crossing pedestrians hurry if a vehicle closes in; they never stop
      // or turn back on the carriageway.
      const hurrying=p.state==='cross'&&cars.some(c=>distance(c.position,p.position)<15);
-     const pace=p.state==='flee'?3.4:p.state==='cross'?(hurrying?3.2:2.2):1.35,step=Math.min(len,pace*dt),heading=Math.atan2(dx,dz),side=p.num%2?1:-1;
+     const pace=p.state==='flee'?3.4:p.state==='cross'?(hurrying?3.2:2.2):p.area==='baraat'?BARAAT_DANCER_SPEED:1.35,step=Math.min(len,pace*dt),heading=Math.atan2(dx,dz),side=p.num%2?1:-1;
      // First clear angle wins, in the same order as before. The old code
      // built the 7-angle array + 7 motion objects + 7 car-collider arrays
      // per moving person per frame; this loop allocates nothing itself
@@ -203,9 +244,9 @@ export class StreetPeople {
    }
    // Timeout clears every reservation; a blocked customer never owns a queue forever.
    if(!p.stroller&&p.state!=='vendor'&&p.state!=='retreated'&&p.time>24&&this.leaveSeat(p,world,cars,player)){this.release(p);p.state='leave';p.target={x:-240+p.shop*8,z:-10.4};p.time=0;}
-   const sway=(p.state==='pause'||p.state==='waitCross'||p.state==='wait')?idleSway(p.time,p.num*1.3):0;
+   const sway=(p.state==='pause'||p.state==='waitCross'||p.state==='wait'||p.state==='dance')?idleSway(p.time,p.num*1.3):0;
    p.view.group.position.set(p.position.x,PEDESTRIAN_FLOOR_OFFSET+sway,p.position.z);p.view.group.rotation.y=p.yaw;
-   const anim=p.state==='vendor'?(p.shop===2?'prepare':'talk'):p.state==='drink'?(p.time<0.8?'sit_down':p.time>8?'stand':p.shop===1?'sit_smoke':'sit_drink'):p.state==='react'?'react':p.speed>0.1?(p.state==='flee'?'flee':'walk'):p.state==='order'?'talk':'wait';
+   const anim=p.state==='vendor'?(p.shop===2?'prepare':'talk'):p.state==='dance'?'talk':p.state==='drink'?(p.time<0.8?'sit_down':p.time>8?'stand':p.shop===1?'sit_smoke':'sit_drink'):p.state==='react'?'react':p.speed>0.1?(p.state==='flee'?'flee':'walk'):p.state==='order'?'talk':'wait';
    if(p.actionTime){p.actionTime=Math.max(0,p.actionTime-dt);if(!p.actionTime)p.action=undefined;}
    p.view.update(dt,p.action??anim,p.speed);
   }
@@ -225,6 +266,10 @@ export class StreetPeople {
   * cross only inside the 6 m zebra corridor. No state ever targets the
   * carriageway, and no movement candidate off the pavement is accepted. */
  private strollerClear(next:Point,p:Person):boolean{
+  // Phase 4 — baraat dancers walk on the road beside the car by design;
+  // car collision is still handled by moveCircle against carSolids, and
+  // the 0.63 m separation check still applies.
+  if(p.area==='baraat')return true;
   if(p.area==='cp-ring'){const r=Math.hypot(next.x,next.z);return r>=49&&r<=56;}
   if((p.area==='mg-road'||p.area==='noida')&&p.route&&p.mouth&&p.mouthOther){
    if(p.state==='cross')return segmentDistance(next,p.mouth,p.mouthOther)<=3.5;
@@ -244,6 +289,10 @@ export class StreetPeople {
   return {x:p.position.x+(dx<0?-4:4),z:p.side==='south'?SOUTH_PAVEMENT.z:NORTH_PAVEMENT.z};
  }
  private updateStroller(p:Person,cars:readonly VehicleController[]):void{
+  // Phase 4 — the baraat crowd follows the anchor (the car) instead of
+  // any pavement: hold and dance at the assembly slot while the anchor
+  // is out of range, walk beside the car once it is near.
+  if(p.area==='baraat'){this.updateBaraatDancer(p);return;}
   // Phase 4 — step aside: a car closing in (within 9 m, over 8 km/h) makes
   // a strolling pedestrian stop and wait instead of walking on; they resume
   // once the car has passed or after 2 s. A fast car inside 6 m still
@@ -274,6 +323,24 @@ export class StreetPeople {
   }else if(p.state==='flee'&&(distance(p.position,p.target)<0.3||p.time>12)){
    this.release(p);p.state='stroll';p.time=0;p.target=this.strollTarget(p);
   }
+ }
+ /** Phase 4 — one baraat dancer per frame. No allocations: the target
+  * is written in place, and the hold/dance transitions only retarget
+  * when the dancer is actually out of place. A fleeing dancer (scared
+  * by a fast car) rejoins the crowd the same way the market strollers
+  * do — state back to 'stroll', target back to the anchor. */
+ private updateBaraatDancer(p:Person):void{
+  if(p.state==='flee'&&(distance(p.position,p.target)<0.3||p.time>12)){this.release(p);p.state='stroll';p.time=0;}
+  const anchor=this.baraatAnchor;
+  if(!anchor){
+   const home=p.baraatHome??p.target;
+   if(distance(p.position,home)>0.3){p.state='stroll';p.target.x=home.x;p.target.z=home.z;}
+   else p.state='dance';
+   return;
+  }
+  const off=p.baraatOffset??{x:0,z:0};
+  p.target.x=anchor.x+off.x;p.target.z=anchor.z+off.z;
+  p.state=distance(p.position,p.target)<0.6?'dance':'stroll';
  }
  /** CP ring: loop the footpath forever, ~3 m per waypoint. A blocked
   * stroller reverses direction instead of standing against a building. */

@@ -51,9 +51,16 @@ import { trafficTargetCount } from '../systems/TrafficDensity';
 import { WantedSystem } from '../systems/WantedSystem';
 import { PhoneState } from '../systems/PhoneState';
 import type { PhoneTab } from '../systems/PhoneState';
-import { MissionFramework, loadMissionSave, saveMissionSave, freshMissionSave } from '../systems/MissionFramework';
+import { MissionFramework, loadMissionSave, saveMissionSave, freshMissionSave, HARD_IMPACT_SPEED } from '../systems/MissionFramework';
 import type { MissionResult } from '../systems/MissionFramework';
-import { DELIVERY_BOY_MISSIONS, DELIVERY_BOY_CHAIN, FIRST_CAR_NAME } from '../systems/DeliveryBoyChain';
+import { DELIVERY_BOY_CHAIN, FIRST_CAR_NAME } from '../systems/DeliveryBoyChain';
+import { SHAADI_MISSIONS } from '../systems/ShaadiChain';
+import {
+  ACT2_CHAINS, ALL_MISSION_DEFS, ACT2_CHAIN_BONUS, ACT2_CHAIN_COMPLETE_MESSAGE,
+  nextAct2Offered, act2LockReason, chainLabel, missionChain,
+} from '../systems/Act2Chains';
+import { BeerCrates } from '../systems/BeerCrates';
+import { planBaraatCrowd, baraatTooFast } from '../systems/BaraatCrowd';
 import { loadBests, recordBest, payoffLines } from '../systems/Surprise';
 import type { FinishRecord } from '../systems/Surprise';
 import { Garage, freshGarageSave } from '../systems/Garage';
@@ -150,6 +157,12 @@ export class Game {
   private garage!: Garage;
   private taxi = new TaxiJob();
   private goodsCare = new CargoCare();
+  /** Phase 4 — Beer Run bottles (same impacts as care, counted as
+   * bottles) and the baraat crowd latch (dancers follow the car only
+   * once it reaches the assembly) + pace-warning throttle. */
+  private beerCrates = new BeerCrates();
+  private baraatFollowing = false;
+  private baraatWarnTimer = 0;
   /** Phase 1 — sustained-speeding timer (10 Hz block, seconds over the limit). */
   private speedTimer = 0;
   private ui: GameUI;
@@ -176,10 +189,10 @@ export class Game {
       // storage as ProgressStore); a bad or missing save starts fresh.
       let missionSave = freshMissionSave();
       try { missionSave = loadMissionSave(localStorage); } catch { /* fresh */ }
-      this.framework = new MissionFramework(DELIVERY_BOY_MISSIONS, missionSave);
+      this.framework = new MissionFramework(ALL_MISSION_DEFS, missionSave);
       this.saveProgress();
     } catch { this.saveAvailable = this.saveWritable = false; }
-    this.framework ??= new MissionFramework(DELIVERY_BOY_MISSIONS);
+    this.framework ??= new MissionFramework(ALL_MISSION_DEFS);
     this.neighborhood ??= new Neighborhood({cash:this.mission.cash,neighborhood:freshNeighborhood()},next=>this.commitNeighborhood(next));
     // Phase 3 — the garage restores from the same save (a missing `garage`
     // key loads fresh); a Phase 2 chain completion already on record
@@ -225,6 +238,8 @@ export class Game {
     this.traffic.applyQuality(resolvedQuality(this.settings));
     this.market=new MarketView(this.scene);this.people=new StreetPeople(this.scene, resolvedQuality(this.settings));
     this.clusters=new ClusterView(this.scene);this.populations=CLUSTERS.map(c=>new LocalPopulation(this.scene,c.population,c.id));
+    // Phase 4 — a save reloaded mid-baraat restores the crowd with the mission.
+    if (this.framework.activeDef?.id === 'sh-02-baraat') this.spawnBaraat();
     motorPoolBays.forEach((bay,i)=>{this.fleet[i+1].position={x:bay.x,z:bay.z};this.fleet[i+1].yaw=bay.yaw;});
     const civilian=new VehicleController(VEHICLE_SPECS[0]);civilian.position={x:-182,z:12.5};civilian.yaw=Math.PI/2;civilian.occupant=`driver-${civilian.id}`;this.fleet.push(civilian);this.fleetViews.push(new VehicleView(civilian.spec,'DL 4C LM 5831',{allowImported:false}));
     this.cars = [...this.fleet, ...this.traffic.cars];
@@ -272,6 +287,28 @@ export class Game {
           this.settings.clockMinutes = this.clock.current;
           this.applySettings();
         }
+        this.phone = false; this.syncScreen();
+        this.saveMissions(); this.saveProgress();
+        this.ui.toast(`${def.title} — ${def.objectives[0].title} · ${Math.ceil(def.timeLimitSeconds / 60)} min on the clock.`);
+      },
+      // Phase 4 — Act 2 (Party Night → Beer Run → Shaadi, in story order).
+      // One button for all three chains: the registry picks the next
+      // offered mission and the prerequisite gate lives there, so the
+      // button and the Missions tab can never disagree.
+      act2: () => {
+        if (this.jobBusy) return;
+        const next = nextAct2Offered(this.framework);
+        if (!next) return;
+        const def = this.framework.accept(next.def.id);
+        if (!def) return;
+        if (def.startClockMinutes !== undefined) {
+          this.clock.setMinutes(def.startClockMinutes);
+          this.settings.timeOfDay = this.clock.preset;
+          this.settings.clockMinutes = this.clock.current;
+          this.applySettings();
+        }
+        if (def.chain === 'beer-run') this.beerCrates.reset();
+        if (def.id === 'sh-02-baraat') this.spawnBaraat();
         this.phone = false; this.syncScreen();
         this.saveMissions(); this.saveProgress();
         this.ui.toast(`${def.title} — ${def.objectives[0].title} · ${Math.ceil(def.timeLimitSeconds / 60)} min on the clock.`);
@@ -420,6 +457,7 @@ export class Game {
       this.ui.recoveryStatus('No clear recovery space. Resume and move a blocking car, then try again.'); return;
     }
     this.framework.cancel(); this.saveMissions();
+    this.people.clearBaraat(); this.baraatFollowing = false;
     this.interaction.cancel();this.stand(true);this.input.reset(); this.input.reverse = false; this.interaction.message = '';
     this.circuit=undefined;this.exitPhotoMode(true);
     this.camera.reset(); this.saveProgress(); this.paused = false;
@@ -486,11 +524,23 @@ export class Game {
       } else if (fw.isChainComplete(DELIVERY_BOY_CHAIN)) {
         lines.push(`Delivery Boy chain complete — the ${FIRST_CAR_NAME} is yours! Find it in the Garage tab.`);
       }
+      // Phase 4 — the next Act 2 mission in story order, its briefing,
+      // the lock reason while Act 1 is unfinished, or the Act 2 done line.
+      const nextAct2 = nextAct2Offered(fw);
+      if (nextAct2) {
+        lines.push(`${nextAct2.def.title} — ${nextAct2.def.giver} · ₹${nextAct2.def.baseReward} · ${Math.ceil(nextAct2.def.timeLimitSeconds / 60)} min · Accept below`);
+        lines.push(nextAct2.def.briefing);
+      } else if (ACT2_CHAINS.every(c => fw.isChainComplete(c))) {
+        lines.push('Act 2 complete — you drove the baraat! Replay any Party, Beer Run or Shaadi mission for stars.');
+      } else {
+        const reason = act2LockReason(fw);
+        if (reason) lines.push(reason);
+      }
     }
     if (this.taxi.active) {
       lines.push(this.taxiCardText());
     }
-    for (const def of DELIVERY_BOY_MISSIONS) {
+    for (const def of ALL_MISSION_DEFS) {
       const record = fw.recordOf(def.id);
       if (record?.status === 'completed') {
         lines.push(`${def.title} — ${'★'.repeat(record.stars)}${'☆'.repeat(3 - record.stars)} · best ${Math.round(record.bestTimeSeconds ?? 0)}s`);
@@ -678,6 +728,15 @@ export class Game {
       if (fwEvent === 'objective') this.ui.toast(this.framework.activeObjective?.title ?? 'Objective complete');
       if (fwEvent === 'completed' || fwEvent === 'failed') this.applyMissionResult();
 
+      // Phase 4 — Beer Run bottles: the same fresh impacts that drain
+      // care break bottles (2 per hard impact, 1 per soft knock). The
+      // run may already have failed on this step — then there is no
+      // active mission and nothing to count.
+      if (this.framework.activeDef?.chain === 'beer-run' && this.car.driving && this.car.impact) {
+        const broke = this.beerCrates.recordImpact(Math.abs(this.car.speed) >= HARD_IMPACT_SPEED);
+        if (broke > 0) this.ui.toast(`A bottle broke! ${this.beerCrates.intact}/12 left — drive it like glass.`);
+      }
+
       // Phase 3 — goods-run cargo care samples the same driven-car
       // observation as the framework (only while a goods run is live);
       // the care bonus rides into confirmGoods at handover.
@@ -701,6 +760,18 @@ export class Game {
       }
       this.accumulator -= step;
     }
+    // Phase 4 — the baraat follows the car once it reaches the assembly
+    // (latched: once engaged it stays engaged until the mission ends;
+    // before that the dancers hold at their assembly slots and dance).
+    const baraatDef = this.framework.activeDef?.id === 'sh-02-baraat'
+      ? SHAADI_MISSIONS.find(d => d.id === 'sh-02-baraat')
+      : undefined;
+    if (!baraatDef) this.baraatFollowing = false;
+    else if (!this.baraatFollowing) {
+      const anchorFocus = this.car.driving ? this.car.position : this.player.position;
+      if (distance(anchorFocus, baraatDef.objectives[0].target) < 120) this.baraatFollowing = true;
+    }
+    this.people.setBaraatAnchor(this.baraatFollowing ? (this.car.driving ? this.car.position : this.player.position) : null);
     this.people.update(dt,this.world,this.cars,this.car.driving?this.car.position:this.player.position,this.car.driving?undefined:this.player.position,this.autoQualityTier ?? resolvedQuality(this.settings));
     this.populations.forEach(p=>p.update(dt,this.world,this.cars,this.car.driving?this.car.position:this.player.position,this.car.driving?undefined:this.player.position,this.autoQualityTier ?? resolvedQuality(this.settings)));
     this.updateCircuit();
@@ -727,6 +798,12 @@ export class Game {
       if (outcome === 'busted') { this.ui.toast('Busted! The police caught up — wanted level cleared.'); this.wanted.clearStatus(); this.missionBusted = true; }
       else if (outcome === 'escaped') { this.ui.toast('You lost them. Wanted level cleared.'); this.wanted.clearStatus(); }
       this.traffic.setPolice(this.wanted.pursuers, this.wanted.pursuers > 0 ? { ...focus } : null);
+      // Phase 4 — baraat pace: over 12 km/h the dancers fall behind.
+      // Throttled to one toast per 5 s so the warning never spams.
+      if (this.framework.activeDef?.id === 'sh-02-baraat' && this.car.driving && baraatTooFast(this.car.kmh)) {
+        this.baraatWarnTimer -= 0.1;
+        if (this.baraatWarnTimer <= 0) { this.baraatWarnTimer = 5; this.ui.toast('Slow down — the baraat dances beside you, not behind you.'); }
+      } else this.baraatWarnTimer = 0;
       const frames=this.metrics.percentiles,info=this.renderer.info;
       this.ui.renderStats(`Frame ms p50 ${frames.p50.toFixed(1)} / p95 ${frames.p95.toFixed(1)} · ${info.render.calls} draws · ${info.render.triangles} triangles · ${info.memory.geometries} geometries / ${info.memory.textures} textures`);
       const ceiling = resolvedQuality(this.settings), current = this.autoQualityTier ?? ceiling;
@@ -798,25 +875,36 @@ export class Game {
   private applyMissionResult(): void {
     const result: MissionResult | null = this.framework.lastResult;
     if (!result) return;
+    const chain = missionChain(result.missionId);
     if (result.completed) {
       this.mission.cash += result.payout;
       try { recordBest(localStorage, result.missionId, result.care, result.careTitle); } catch { /* bests are a bonus */ }
       const record = this.framework.recordOf(result.missionId);
       this.lastFinish = {
         jobId: result.missionId, jobName: result.title,
-        routeLabel: `${result.giver} · Delivery Boy · Act 1`,
+        routeLabel: `${result.giver} · ${chainLabel(chain ?? '')}`,
         extra: false, extraLabel: '',
         condition: result.care, title: result.careTitle, explanation: result.explanation,
         base: result.baseReward, extraReward: 0, care: result.careBonus, total: result.payout,
         replay: (record?.bestTimeSeconds ?? result.elapsedSeconds) < result.elapsedSeconds,
       };
-      if (result.chainComplete && !this.framework.firstCarUnlocked) {
+      if (result.chainComplete && chain === DELIVERY_BOY_CHAIN && !this.framework.firstCarUnlocked) {
         this.framework.firstCarUnlocked = true;
         // Phase 3 — the Baaz stops being a dead flag: the garage hands
         // over the keys free, right now, and it can be driven/upgraded.
         this.garage.unlockBaaz();
         this.applyGarageTuning();
         this.ui.toast(`Chain complete — the ${FIRST_CAR_NAME} is yours! Find it in the Garage tab.`);
+      }
+      // Phase 4 — Act 2 chain completion pays its one-time bonus into
+      // the same wallet (the framework fires the result exactly once,
+      // so the bonus can never pay twice).
+      if (result.chainComplete && chain && chain !== DELIVERY_BOY_CHAIN) {
+        const bonus = ACT2_CHAIN_BONUS[chain] ?? 0;
+        if (bonus > 0) {
+          this.mission.cash = applyDelta(this.mission.cash, bonus);
+          this.ui.toast(ACT2_CHAIN_COMPLETE_MESSAGE[chain] ?? `Chain complete — bonus ₹${bonus}.`);
+        }
       }
       // Phase 3 — the fragile-cake run IS the Surprise: the Halwai
       // counter answers the handover with the payoff dialogue, using the
@@ -825,6 +913,15 @@ export class Game {
         const lines = payoffLines({ jobId: 'cake-order', extra: false, condition: result.care });
         if (lines.length) this.ui.toast(lines[0].text);
       }
+      // Phase 4 — the Beer Run reports its bottles with the result.
+      if (result.completed && chain === 'beer-run') {
+        this.ui.toast(`Crates delivered — ${this.beerCrates.intact}/12 bottles intact.`);
+      }
+    }
+    // Phase 4 — the baraat crowd leaves with the mission, completed or failed.
+    if (result.missionId === 'sh-02-baraat') {
+      this.people.clearBaraat();
+      this.baraatFollowing = false;
     }
     this.saveMissions(); this.saveProgress();
     this.ui.showMissionResult(result);
@@ -857,6 +954,18 @@ export class Game {
   private fleetCar(id: string): VehicleController | undefined {
     const index = VEHICLE_SPECS.findIndex(s => s.id === id);
     return index >= 0 ? this.fleet[index] : undefined;
+  }
+  /** Phase 4 — spawn the baraat crowd for sh-02 at the procession
+   * assembly (the route start, CP east arcade). The quality tier caps
+   * the crowd (12 / 18 / 24); the anchor latch in the frame loop drives
+   * the follow. */
+  private spawnBaraat(): void {
+    const def = SHAADI_MISSIONS.find(d => d.id === 'sh-02-baraat');
+    if (!def) return;
+    const route = roadRoute(def.objectives[0].target, def.objectives[def.objectives.length - 1].target);
+    const assembly = route.length ? route[0] : def.objectives[0].target;
+    this.baraatFollowing = false;
+    this.people.spawnBaraat(planBaraatCrowd(assembly, this.autoQualityTier ?? resolvedQuality(this.settings)));
   }
   private contextPrompt():string|undefined {
     if(this.handover>0)return 'Collecting your cup…';
