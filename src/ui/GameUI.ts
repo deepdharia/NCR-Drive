@@ -24,6 +24,8 @@ import { PHONE_CONTACTS } from '../systems/PhoneState';
 import type { PhoneTab } from '../systems/PhoneState';
 import type { WantedStatus } from '../systems/WantedSystem';
 import { formatClock, presetForMinutes } from '../systems/GameClock';
+import type { MissionFramework, MissionResult } from '../systems/MissionFramework';
+import { DELIVERY_BOY_CHAIN, FIRST_CAR_NAME } from '../systems/DeliveryBoyChain';
 
 /** HUD glyph per time-of-day preset. */
 export const TIME_OF_DAY_GLYPHS: Record<TimeOfDayPreset, string> = { morning: '☀', evening: '◐', dusk: '◐', night: '☾' };
@@ -42,7 +44,7 @@ function speedoDial(): string {
   return `<svg viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="48" class="speedo-face"/>${ticks}<line class="speedo-needle" x1="50" y1="50" x2="50" y2="17" transform="rotate(-120 50 50)"/><circle cx="50" cy="50" r="4" class="speedo-hub"/></svg>`;
 }
 
-interface UIActions { journey:()=>void; start:()=>void; phone:()=>void; phoneTab:(tab:PhoneTab)=>void; pause:()=>void; interact:()=>void; accept:()=>void; story:()=>void; cancelStory:()=>void; quality:()=>void; timeOfDay:()=>void; recover:()=>void; sensitivity:(kind:'steeringSensitivity'|'cameraSensitivity',value:number)=>void; buy:()=>void; pay:()=>void; closeShop:()=>void; supply:()=>void; cancelSupply:()=>void; receive:()=>void; receiveGoods:()=>void; cancelGoods:()=>void; exitPhoto:()=>void; audio:()=>void; volume:(value:number)=>void; musicVolume:(value:number)=>void; waypoint:(point:Point)=>void; clearWaypoint:()=>void }
+interface UIActions { journey:()=>void; start:()=>void; phone:()=>void; phoneTab:(tab:PhoneTab)=>void; pause:()=>void; interact:()=>void; accept:()=>void; story:()=>void; cancelStory:()=>void; deliveryBoy:()=>void; downloadCard:()=>void; dismissResult:()=>void; quality:()=>void; timeOfDay:()=>void; recover:()=>void; sensitivity:(kind:'steeringSensitivity'|'cameraSensitivity',value:number)=>void; buy:()=>void; pay:()=>void; closeShop:()=>void; supply:()=>void; cancelSupply:()=>void; receive:()=>void; receiveGoods:()=>void; cancelGoods:()=>void; exitPhoto:()=>void; audio:()=>void; volume:(value:number)=>void; musicVolume:(value:number)=>void; waypoint:(point:Point)=>void; clearWaypoint:()=>void }
 
 const phoneIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M10 18h4"/></svg>';
 
@@ -95,7 +97,8 @@ export class GameUI {
           <div class="app-heading"><span>↗ Neighborhood</span><small>LIVING DELHI</small></div><article class="activity-card"><h3>Market Lane · बाज़ार गली</h3><p>Head west from CP. Park, walk to Neem Chai, pay with fictional game currency, sit and drink. Visit Gali Baithak for local news and Nimbu Corner for a fruit supply job.</p><p data-neighborhood></p><button class="primary" data-action="receive" hidden>Confirm cold-store receipt · ₹650</button><button class="cancel-job" data-action="cancelSupply" hidden>Cancel supply delivery</button></article>
           </div>
           <div class="phone-panel" data-phone-panel="missions">
-          <div class="app-heading"><span>↗ Missions</span><small>DELIVERY BOY · PHASE 2</small></div><ul class="phone-mission-list" data-phone-missions></ul>
+          <div class="app-heading"><span>↗ Missions</span><small>DELIVERY BOY · ACT 1</small></div><ul class="phone-mission-list" data-phone-missions></ul>
+          <div class="app-heading"><span>↗ Delivery Boy</span><small>CHAIN 1 · 8 MISSIONS</small></div><article class="activity-card"><h3>Delivery Boy · Act 1</h3><p data-delivery-boy>Open DelhiOS to see the next delivery.</p><button class="primary" data-action="deliveryBoy">Accept next delivery →</button></article>
           <div class="app-heading"><span>↗ Goods delivery</span><small>LOCAL JOBS</small></div><article class="activity-card"><h3 data-goods-title>No goods job yet</h3><p data-goods-status>Accept a prepared order at a cluster shop — flowers or cake — and hand it over at the destination counter.</p><button class="primary" data-action="receiveGoods" hidden>Confirm handover</button><button class="cancel-job" data-action="cancelGoods" hidden>Cancel goods delivery</button></article>
           <div class="app-heading"><span>↗ City Stories</span><small>CHAPTER 01</small></div><article class="activity-card"><span class="story-tag" data-story-name>KABIR’S EVENING RUN</span><h3 data-story-description>One evening. Three stops.</h3><p data-story-status>Collect paperwork, cross the circle and finish a handover on foot. 4 minutes · ₹1,200.</p><button class="primary" data-action="story">Start chapter →</button><p>Kabir’s Regional Dispatch: Delhi pickup → Gurugram delivery. 12 minutes · ₹2,400. All three regions remain open for exploration.</p><button class="cancel-job" data-action="journey">Start regional dispatch →</button><button class="cancel-job" data-action="cancelStory" hidden>Abandon chapter</button></article>
           <div class="app-heading"><span>◈ Hustle</span><small>LOCAL GIGS</small></div><article class="gig-card"><span class="gig-tag">YOUR FIRST GIG</span><h3>Shivaji Stadium<br>Courier Run</h3><p>One parcel. A short drive through CP. Hand it over on foot at the stadium metro.</p><div class="gig-reward"><strong>₹750</strong><span>No time limit<br>Parcel included</span></div><button class="primary" data-action="accept">Accept delivery →</button></article>
@@ -112,7 +115,8 @@ export class GameUI {
         <p class="recovery-note" id="recovery-policy">Stuck? Recovery is free. Your nearby car returns to a clear road.<br>Active jobs are cancelled without payout. Earned money is kept.</p><button class="graphics-button" data-action="recover" aria-describedby="recovery-policy">Recover to a clear road · Free</button><p data-recovery-status role="status"></p>
         <button class="primary" data-action="pause">Back to the city →</button></div></section>
       <section class="shop-modal" hidden role="dialog" aria-modal="true" aria-label="Neighborhood interaction"><div><span class="eyebrow">LIVING DELHI · GAME CURRENCY ONLY</span><h2 data-shop-title></h2><p data-shop-copy></p><button class="primary" data-action="buy" hidden>Order drink</button><button class="primary" data-action="pay" hidden>Confirm fictional UPI payment</button><button class="graphics-button" data-action="supply" hidden>Help with the fruit supply · ₹650</button><button class="graphics-button" data-action="closeShop">Back to the street</button></div></section>
-      <section class="photo-overlay" hidden aria-label="Photo stop"><div><span class="eyebrow">PHOTO STOP</span><h2 data-photo-title>Viewpoint</h2><p>HUD hidden. Take your screenshot, then exit.</p><button class="primary" data-action="exitPhoto">Exit photo stop →</button></div></section>`;
+      <section class="photo-overlay" hidden aria-label="Photo stop"><div><span class="eyebrow">PHOTO STOP</span><h2 data-photo-title>Viewpoint</h2><p>HUD hidden. Take your screenshot, then exit.</p><button class="primary" data-action="exitPhoto">Exit photo stop →</button></div></section>
+      <section class="mission-result" hidden role="dialog" aria-label="Mission result"><div><span class="eyebrow" data-result-eyebrow>DELIVERY COMPLETE</span><h2 data-result-title></h2><p class="result-stars" data-result-stars></p><p data-result-lines></p><button class="primary" data-action="downloadCard">Download finish card · PNG</button><button class="graphics-button" data-action="dismissResult">Continue driving →</button></div></section>`;
     const options = { signal: this.abort.signal };
     root.addEventListener('click', event => {
       const button = (event.target as Element).closest<HTMLButtonElement>('button[data-action]');
@@ -130,6 +134,9 @@ export class GameUI {
         case 'journey': actions.journey(); break;
         case 'story': actions.story(); break;
         case 'cancelStory': actions.cancelStory(); break;
+        case 'deliveryBoy': actions.deliveryBoy(); break;
+        case 'downloadCard': actions.downloadCard(); break;
+        case 'dismissResult': actions.dismissResult(); break;
         case 'buy': actions.buy(); break;
         case 'pay': actions.pay(); break;
         case 'closeShop': actions.closeShop(); break;
@@ -219,7 +226,7 @@ export class GameUI {
       else if (started) this.element<HTMLButtonElement>('[aria-label="Open DelhiOS phone"]').focus({ preventScroll: true });
     }
   }
-  update(player:PlayerController,car:VehicleController,interaction:InteractionSystem,mission:CourierMission,neighborhood:Neighborhood,saveAvailable:boolean,story:StoryMission,prompt?:string,locked=false,waypoint?:Point):void {
+  update(player:PlayerController,car:VehicleController,interaction:InteractionSystem,mission:CourierMission,neighborhood:Neighborhood,saveAvailable:boolean,story:StoryMission,prompt?:string,locked=false,waypoint?:Point,framework?:MissionFramework):void {
     const driving=car.driving,position=driving?car.position:player.position,region=regionAt(position);
     this.text('[data-region-title]',region==='delhi'?'Delhi · नई दिल्ली':regionLabels[region].split(' · ')[0]);
     this.text('[data-region-detail]',region==='delhi'&&position.x< -130?'Market Lane · बाज़ार गली':regionLabels[region]);this.text('[data-map-region]',regionLabels[region]);
@@ -242,14 +249,15 @@ export class GameUI {
     this.root.querySelectorAll<HTMLElement>('[data-driving]').forEach(e=>{e.hidden=!driving;});this.root.querySelectorAll<HTMLElement>('[data-foot]').forEach(e=>{e.hidden=driving;});
     const courier=mission.state==='active',supply=neighborhood.active,receipt=neighborhood.job==='receipt';
     const goodsActive=neighborhood.goodsActive,goodsReceipt=neighborhood.goods==='receipt',supplyJob=neighborhood.job==='delivery'||neighborhood.job==='receipt';
-    const target=waypoint??(story.active?story.step.target:courier?COURIER_TARGET:supply?(neighborhood.activeTarget??MARKET):MARKET);
+    const fwActive=framework?.activeDef ?? null;
+    const target=waypoint??(fwActive?framework!.activeObjective!.target:story.active?story.step.target:courier?COURIER_TARGET:supply?(neighborhood.activeTarget??MARKET):MARKET);
     if(target!==this.routeTarget||performance.now()-this.routeTime>750){this.cachedRoute=driving?roadRoute(position,target):walkingRoute(position,target);this.routeTarget=target;this.routeTime=performance.now();}
     const route=this.cachedRoute,metres=Math.round(routeLength(route));
     // Named-road guidance: the real roads the route actually uses.
     const via=driving&&route.length?routeRoadNames(route).join(' → '):'';
     const withVia=(s:string)=>via?`${s} · via ${via}`:s;
-    this.text('[data-job-title]',story.active?story.step.title:courier?'Shivaji Stadium Courier Run':goodsActive?neighborhood.goodsName:receipt?'Cold-store receipt · Follow-up':supply?'Fruit crate → Delhi Cold Store':'Explore the neighborhood');
-    this.text('[data-distance]',story.active?withVia(`${metres} m · ${Math.ceil(story.remaining)}s · ${story.step.mode==='foot'?'On-foot handover':'Stop in car'}`):courier?withVia(`${metres} m · Deliver on foot`):goodsReceipt?withVia(`${metres} m · Stop at the counter → DelhiOS → Confirm handover`):goodsActive?withVia(`${metres} m · Deliver the prepared order · ₹${neighborhood.goodsReward}`):receipt?withVia(`${metres} m · Stop by bay → DelhiOS → Confirm receipt`):supply?withVia(`${metres} m · Stop in the goods bay · ₹650`):`${metres} m · Visit Neem Chai on Market Lane`);
+    this.text('[data-job-title]',fwActive?fwActive.title:story.active?story.step.title:courier?'Shivaji Stadium Courier Run':goodsActive?neighborhood.goodsName:receipt?'Cold-store receipt · Follow-up':supply?'Fruit crate → Delhi Cold Store':'Explore the neighborhood');
+    this.text('[data-distance]',fwActive?withVia(`${metres} m · ${Math.ceil(framework!.activeRemaining)}s · ${framework!.activeObjective?.title ?? ''}`):story.active?withVia(`${metres} m · ${Math.ceil(story.remaining)}s · ${story.step.mode==='foot'?'On-foot handover':'Stop in car'}`):courier?withVia(`${metres} m · Deliver on foot`):goodsReceipt?withVia(`${metres} m · Stop at the counter → DelhiOS → Confirm handover`):goodsActive?withVia(`${metres} m · Deliver the prepared order · ₹${neighborhood.goodsReward}`):receipt?withVia(`${metres} m · Stop by bay → DelhiOS → Confirm receipt`):supply?withVia(`${metres} m · Stop in the goods bay · ₹650`):`${metres} m · Visit Neem Chai on Market Lane`);
     this.text('[data-coordinates]',`${position.x.toFixed(1)}, ${position.z.toFixed(1)} · ${driving?'Driving':'On foot'}`);
     this.text('[data-save]',saveAvailable?'Progress saved on this device':'Saving unavailable · Purchases and neighborhood rewards require a successful save');
     this.text('[data-career]',`Neighborhood trust ${neighborhood.data.relationship} · ${neighborhood.data.completed?'Trusted local helper':'Local explorer'}`);
@@ -260,11 +268,24 @@ export class GameUI {
     this.element('[data-action="cancelGoods"]').hidden=!goodsActive;
     this.text('[data-goods-title]',goodsActive?neighborhood.goodsName:neighborhood.data.goodsDone.length?`Goods jobs complete · ${neighborhood.data.goodsDone.length}`:'No goods job yet');
     this.text('[data-goods-status]',goodsActive?(goodsReceipt?'At the handover counter — confirm the receipt in DelhiOS.':'Deliver the prepared order to the destination counter.'):neighborhood.data.goodsDone.length?`Completed: ${neighborhood.data.goodsDone.join(', ')}. Speak to a shop to find more work.`:'Accept a prepared order at a cluster shop — flowers or cake — and hand it over at the destination counter.');
-    const busy=courier||story.active||supply;
+    const busy=courier||story.active||supply||!!fwActive;
     this.element<HTMLButtonElement>('[data-action="accept"]').disabled=mission.state!=='available'||busy;
     this.text('[data-action="accept"]',mission.state==='completed'?'Delivery complete · ₹750 earned':courier?'Delivery in progress':'Accept delivery →');
     for(const action of ['story','journey'])this.element<HTMLButtonElement>(`[data-action="${action}"]`).disabled=busy;
     this.element('[data-action="cancelStory"]').hidden=!story.active;
+    // Phase 2 — Delivery Boy card: next offered, in progress, or chain done.
+    const nextDelivery = framework?.nextOffered(DELIVERY_BOY_CHAIN);
+    const chainDone = framework?.isChainComplete(DELIVERY_BOY_CHAIN) ?? false;
+    this.text('[data-delivery-boy]', fwActive
+      ? `${fwActive.title} · ${framework!.activeObjective?.title ?? ''} · ${Math.ceil(framework!.activeRemaining)}s left`
+      : chainDone
+        ? `Chain complete — the ${FIRST_CAR_NAME} is yours! The garage opens in Phase 3.`
+        : nextDelivery
+          ? `${nextDelivery.title} · ${nextDelivery.giver} · ₹${nextDelivery.baseReward} · ${Math.ceil(nextDelivery.timeLimitSeconds / 60)} min`
+          : 'No deliveries right now.');
+    const deliveryButton = this.element<HTMLButtonElement>('[data-action="deliveryBoy"]');
+    deliveryButton.disabled = !!fwActive || !nextDelivery || busy;
+    this.text('[data-action="deliveryBoy"]', chainDone ? 'Chain complete ✓' : fwActive ? 'Delivery in progress' : 'Accept next delivery →');
     this.text('[data-story-status]',story.active?`${story.index+1}/${story.steps.length} · ${story.step.title} · ${Math.ceil(story.remaining)}s remaining`:'Collect paperwork, cross the circle and finish on foot. 4 minutes · ₹1,200.');
     if(waypoint)this.text('[data-distance]',withVia(`${metres} m · Waypoint · Tap the map to move it`));
     this.element('[data-action="clearWaypoint"]').hidden=!waypoint;
@@ -285,6 +306,27 @@ export class GameUI {
   setPhoneMissions(items: string[]): void {
     const list = this.element('[data-phone-missions]');
     list.innerHTML = items.map(i => `<li>${i}</li>`).join('');
+  }
+  /**
+   * Phase 2 — mission result card (stars, payout, time, care). Non-modal:
+   * the payout is already applied; the player dismisses it and keeps
+   * driving. The download button hands the Game's FinishRecord to the
+   * ported canvas FinishCard via the `downloadCard` action.
+   */
+  showMissionResult(result: MissionResult): void {
+    const card = this.element('.mission-result');
+    this.text('[data-result-eyebrow]', result.completed ? (result.chainComplete ? 'CHAIN COMPLETE · DELIVERY BOY' : 'DELIVERY COMPLETE') : 'DELIVERY FAILED');
+    this.text('[data-result-title]', result.title);
+    this.text('[data-result-stars]', result.completed ? '★'.repeat(result.stars) + '☆'.repeat(3 - result.stars) : '—');
+    const mins = Math.floor(result.elapsedSeconds / 60), secs = Math.round(result.elapsedSeconds % 60);
+    this.text('[data-result-lines]', result.completed
+      ? `Payout ₹${result.payout.toLocaleString('en-IN')} (base ₹${result.baseReward} + care ₹${result.careBonus}) · ${mins}:${String(secs).padStart(2, '0')} · Care ${result.care}/100 · “${result.careTitle}”. ${result.explanation}${result.chainComplete ? ` Chain complete — the ${FIRST_CAR_NAME} is yours!` : ''}`
+      : (result.failText ?? 'Delivery failed. No payout.'));
+    this.element<HTMLButtonElement>('[data-action="downloadCard"]').hidden = !result.completed;
+    card.hidden = false;
+  }
+  hideMissionResult(): void {
+    this.element('.mission-result').hidden = true;
   }
   /** Phase 1 — Wanted tab + HUD chip, from the live wanted level. */
   setWanted(level: number, status: WantedStatus): void {

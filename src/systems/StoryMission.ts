@@ -1,5 +1,8 @@
 import { distance } from '../core/math';
 import type { Point } from '../core/math';
+/** One spoken line, used by the Surprise payoff dialogue (ported from
+ * `origin/improve/regional-journeys`) and any later dialogue UI. */
+export interface DialogueLine { speaker: string; text: string }
 export interface MissionStep { title: string; dialogue: string; target: Point; mode: 'drive' | 'foot' }
 export const REGIONAL_JOURNEY: readonly MissionStep[] = [
   {title:'Collect Kabir’s dispatch at the east arcade',dialogue:'Kabir: Take this dispatch to IFFCO Chowk in Gurugram. Follow the southwest signs; stop in the marked bay.',target:{x:92,z:0},mode:'drive'},

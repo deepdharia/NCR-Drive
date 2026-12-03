@@ -36,6 +36,8 @@ import { createDistrictLayout } from '../world/DistrictLayout';
 import { roadRoute } from '../systems/Navigation';
 import { motorPoolBays, roadsideRetreat, nearestRoad, projection, ends, regionAt } from '../world/WorldRoads';
 import { RegionalView } from '../world/RegionalView';
+import { RegionalScenery } from '../world/RegionalScenery';
+import { ShowcaseView } from '../world/ShowcaseView';
 import { DistrictView } from '../world/DistrictView';
 import { NcrLandmarks } from '../world/NcrLandmarks';
 import { RoadDetail } from '../world/RoadDetail';
@@ -49,8 +51,16 @@ import { trafficTargetCount } from '../systems/TrafficDensity';
 import { WantedSystem } from '../systems/WantedSystem';
 import { PhoneState } from '../systems/PhoneState';
 import type { PhoneTab } from '../systems/PhoneState';
+import { MissionFramework, loadMissionSave, saveMissionSave, freshMissionSave } from '../systems/MissionFramework';
+import type { MissionResult } from '../systems/MissionFramework';
+import { DELIVERY_BOY_MISSIONS, DELIVERY_BOY_CHAIN, FIRST_CAR_NAME } from '../systems/DeliveryBoyChain';
+import { loadBests, recordBest } from '../systems/Surprise';
+import type { FinishRecord } from '../systems/Surprise';
+import { downloadFinishCard } from '../ui/FinishCard';
 import { ClusterView } from '../world/ClusterView';
 import { LocalPopulation } from '../people/LocalPopulation';
+import { StoryCast } from '../people/StoryCast';
+import { AmbientLife } from '../people/AmbientLife';
 import { CLUSTERS, CLUSTER_SHOPS, goodsJobById, shopLabel } from '../world/ClusterData';
 import type { Cluster, ClusterShop } from '../world/ClusterData';
 import { Reservations } from '../systems/Neighborhood';
@@ -81,6 +91,17 @@ export class Game {
   private district: DistrictView;
   private central: CentralDelhiView;
   private regional: RegionalView;
+  /** Phase 2 ports (PR #13 / PR #14): CP showcase arcade, regional
+   * corridor scenery, story cast, ambient birds + animals. */
+  private showcase: ShowcaseView;
+  private scenery: RegionalScenery;
+  private cast: StoryCast;
+  private life: AmbientLife;
+  /** Cached collider references (positions are static for the cast and
+   * mutated in place for animals — same objects, so caching the arrays
+   * once adds no per-step allocation). */
+  private castColliders: Solid[] = [];
+  private lifeColliders: Solid[] = [];
   private landmarks: NcrLandmarks;
   private roadDetail!: RoadDetail;
   private streetProps!: StreetProps;
@@ -105,7 +126,7 @@ export class Game {
   private modal=false;private shopIndex=0;private payment:number|undefined;
   private seated:string|undefined;private drinkTime=0;private standing=0;private consumedAtSeat=false;private rewardRetry=0;private handover=0;
   private waypoint?:Point;
-  private get jobBusy():boolean{return this.story.active||this.mission.state==='active'||this.neighborhood.active;}
+  private get jobBusy():boolean{return !!this.framework.active||this.story.active||this.mission.state==='active'||this.neighborhood.active;}
   private saveAvailable = true;
   private saveWritable = true;
   private settings = defaultSettings();
@@ -114,6 +135,11 @@ export class Game {
   private clock: GameClock;
   private wanted = new WantedSystem();
   private phoneState = new PhoneState();
+  /** Phase 2 — the Delivery Boy mission framework (one framework, the
+   * chain is content) and the last finish-card record for download. */
+  private framework!: MissionFramework;
+  private missionBusted = false;
+  private lastFinish?: FinishRecord;
   /** Phase 1 — sustained-speeding timer (10 Hz block, seconds over the limit). */
   private speedTimer = 0;
   private ui: GameUI;
@@ -136,8 +162,14 @@ export class Game {
       this.mission.cash = saved.cash;
       this.mission.state = saved.courierCompleted ? 'completed' : 'available';
       this.neighborhood = new Neighborhood({cash:saved.cash,neighborhood:saved.neighborhood},next=>this.commitNeighborhood(next));
+      // Phase 2 — mission state restores from its own versioned key (same
+      // storage as ProgressStore); a bad or missing save starts fresh.
+      let missionSave = freshMissionSave();
+      try { missionSave = loadMissionSave(localStorage); } catch { /* fresh */ }
+      this.framework = new MissionFramework(DELIVERY_BOY_MISSIONS, missionSave);
       this.saveProgress();
     } catch { this.saveAvailable = this.saveWritable = false; }
+    this.framework ??= new MissionFramework(DELIVERY_BOY_MISSIONS);
     this.neighborhood ??= new Neighborhood({cash:this.mission.cash,neighborhood:freshNeighborhood()},next=>this.commitNeighborhood(next));
     // Phase 1 — the clock resumes from the saved time (or its preset anchor).
     this.clock = new GameClock(this.settings.clockMinutes ?? PRESET_ANCHOR_MINUTES[this.settings.timeOfDay ?? 'morning']);
@@ -157,7 +189,13 @@ export class Game {
     const layout = createDistrictLayout(); this.world = new CollisionWorld(layout.solids);
     this.district = new DistrictView(this.scene, layout, this.renderer);
     this.central = new CentralDelhiView(this.scene, this.district.lighting);
+    this.showcase = new ShowcaseView(this.scene);
     this.regional = new RegionalView(this.scene, this.district.lighting);
+    this.scenery = new RegionalScenery(this.scene);
+    this.cast = new StoryCast(this.scene);
+    this.life = new AmbientLife(this.scene);
+    this.castColliders = this.cast.colliders;
+    this.lifeColliders = this.life.colliders;
     this.landmarks = new NcrLandmarks(this.scene, this.district.lighting);
     this.roadDetail = new RoadDetail(this.scene);
     this.streetProps = new StreetProps(this.scene, this.district.lighting);
@@ -203,6 +241,32 @@ export class Game {
       },
       recover: () => this.recover(),
       phoneTab: (tab: PhoneTab) => { if (this.phoneState.selectTab(tab)) this.ui.setPhoneTab(tab); },
+      deliveryBoy: () => {
+        if (this.jobBusy) return;
+        const next = this.framework.nextOffered(DELIVERY_BOY_CHAIN);
+        if (!next) return;
+        const def = this.framework.accept(next.id);
+        if (!def) return;
+        // A night mission starts at night: jump the running clock.
+        if (def.startClockMinutes !== undefined) {
+          this.clock.setMinutes(def.startClockMinutes);
+          this.settings.timeOfDay = this.clock.preset;
+          this.settings.clockMinutes = this.clock.current;
+          this.applySettings();
+        }
+        this.phone = false; this.syncScreen();
+        this.saveMissions(); this.saveProgress();
+        this.ui.toast(`${def.title} — ${def.objectives[0].title} · ${Math.ceil(def.timeLimitSeconds / 60)} min on the clock.`);
+      },
+      downloadCard: () => {
+        const record = this.lastFinish;
+        if (!record) return;
+        try {
+          downloadFinishCard(record, loadBests(localStorage)[record.jobId]);
+          this.ui.toast('Finish card downloaded · PNG');
+        } catch { this.ui.toast('Finish card could not be drawn on this device.'); }
+      },
+      dismissResult: () => this.ui.hideMissionResult(),
       accept: () => {
         if (!this.jobBusy && this.mission.accept()) { this.phone = false; this.syncScreen(); this.ui.toast('Parcel collected. Follow DelhiNav and deliver on foot.'); }
       },
@@ -260,7 +324,7 @@ export class Game {
     const quality = this.autoQualityTier ?? resolvedQuality(this.settings), profile = QUALITY[quality];
     this.renderer.shadowMap.enabled = profile.shadowSize > 0;
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, mobile ? Math.min(1.25, profile.pixelRatio) : profile.pixelRatio));
-    this.district.setQuality(quality); this.central.setQuality(quality); this.regional.setQuality(quality); this.landmarks.setQuality(quality);
+    this.district.setQuality(quality); this.central.setQuality(quality); this.regional.setQuality(quality); this.scenery.setQuality(quality); this.landmarks.setQuality(quality);
     this.traffic.applyQuality(quality);
     this.roadDetail.setQuality(quality); this.streetProps.setQuality(quality); this.buildingKit.setQuality(quality);
     this.district.lighting.setTimeOfDay(this.clock.preset);
@@ -275,6 +339,7 @@ export class Game {
     if (!recoverToRoad(this.world, this.car, this.player, [...this.otherCars(),...this.people.colliders], this.mission, this.neighborhood, this.story)) {
       this.ui.recoveryStatus('No clear recovery space. Resume and move a blocking car, then try again.'); return;
     }
+    this.framework.cancel(); this.saveMissions();
     this.interaction.cancel();this.stand(true);this.input.reset(); this.input.reverse = false; this.interaction.message = '';
     this.circuit=undefined;this.exitPhotoMode(true);
     this.camera.reset(); this.saveProgress(); this.paused = false;
@@ -308,17 +373,37 @@ export class Game {
     this.ui.setPhoneMissions(this.missionLines());
     this.ui.setClockTime(this.clock.current);
   }
-  /** Missions tab (v1 shell): whatever the mission framework reports now,
-   * plus the honest line that the Delivery Boy chain lands in Phase 2. */
+  /** Missions tab: the real Delivery Boy chain first, then the older live
+   * jobs. The "arrives in Phase 2" line is gone — the chain is here. */
   private missionLines(): string[] {
     const lines: string[] = [];
+    const fw = this.framework;
+    if (fw.activeDef) {
+      lines.push(`▶ ${fw.activeDef.title} — ${fw.activeObjective?.title ?? ''} · ${Math.ceil(fw.activeRemaining)}s left`);
+      lines.push(fw.activeDef.briefing);
+    } else {
+      const next = fw.nextOffered(DELIVERY_BOY_CHAIN);
+      if (next) {
+        lines.push(`${next.title} — ${next.giver} · ₹${next.baseReward} · ${Math.ceil(next.timeLimitSeconds / 60)} min · Accept below`);
+        lines.push(next.briefing);
+      } else if (fw.isChainComplete(DELIVERY_BOY_CHAIN)) {
+        lines.push(`Delivery Boy chain complete — the ${FIRST_CAR_NAME} is yours! The garage opens in Phase 3.`);
+      }
+    }
+    for (const def of DELIVERY_BOY_MISSIONS) {
+      const record = fw.recordOf(def.id);
+      if (record?.status === 'completed') {
+        lines.push(`${def.title} — ${'★'.repeat(record.stars)}${'☆'.repeat(3 - record.stars)} · best ${Math.round(record.bestTimeSeconds ?? 0)}s`);
+      } else if (record?.status === 'failed') {
+        lines.push(`${def.title} — failed · retry available`);
+      }
+    }
     if (this.story.active) lines.push(`${this.story.step.title} — ${Math.ceil(this.story.remaining)}s left`);
     else lines.push('Kabir’s Evening Run — available in City Stories below');
     if (this.mission.state === 'active') lines.push('Shivaji Stadium Courier Run — parcel in hand, deliver on foot');
     else if (this.mission.state === 'available') lines.push('Shivaji Stadium Courier Run — available in Hustle below');
     else lines.push('Shivaji Stadium Courier Run — delivered · ₹750 earned');
     if (this.neighborhood.active) lines.push('Neighbourhood job in progress — see the job card below');
-    lines.push('Delivery Boy chain (8 missions) arrives in Phase 2.');
     return lines;
   }
   /**
@@ -382,11 +467,11 @@ export class Game {
     this.selectNearbyCar();
     const focus=this.car.driving?this.car.position:this.player.position;
     if(this.waypoint&&distance(focus,this.waypoint)<15){this.waypoint=undefined;vibrateTap();this.ui.toast('Waypoint reached.');}
-    const target = this.waypoint??(this.story.active ? this.story.step.target : this.mission.state==='active'?COURIER_TARGET:this.neighborhood.active?(this.neighborhood.activeTarget??MARKET):MARKET);
+    const target = this.waypoint??(this.framework.activeObjective?.target ?? (this.story.active ? this.story.step.target : this.mission.state==='active'?COURIER_TARGET:this.neighborhood.active?(this.neighborhood.activeTarget??MARKET):MARKET));
     this.district.delivery.visible = distance(target,this.car.driving?this.car.position:this.player.position)>20 || this.jobBusy;
     this.district.delivery.position.set(target.x, 0, target.z);
 
-    this.ui.update(this.player, this.car, this.interaction, this.mission, this.neighborhood, this.saveAvailable, this.story,this.contextPrompt(),this.interaction.busy||this.handover>0,this.waypoint);
+    this.ui.update(this.player, this.car, this.interaction, this.mission, this.neighborhood, this.saveAvailable, this.story,this.contextPrompt(),this.interaction.busy||this.handover>0,this.waypoint,this.framework);
     this.ui.setClockTime(this.clock.current);
     this.ui.setWanted(this.wanted.level, this.wanted.status);
   }
@@ -404,7 +489,7 @@ export class Game {
     const quality = this.autoQualityTier ?? resolvedQuality(this.settings);
     this.fleetViews.forEach((view,i)=>{view.group.visible=distance(this.fleet[i].position,focus)<450;if(view.group.visible){view.update(this.fleet[i],dt);view.setDetail(distance(this.fleet[i].position,focus),quality);}});
     this.trafficViews.forEach((view,i)=>{view.group.visible=distance(this.traffic.cars[i].position,focus)<450;if(view.group.visible){view.update(this.traffic.cars[i],dt);view.setDetail(distance(this.traffic.cars[i].position,focus),quality);view.setPolice(this.traffic.isPolice(i));const side=this.traffic.indicatorSide(i);view.setIndicator(this.traffic.isPolice(i)?'hazard':side==='none'?'off':side);}});
-    this.central.update(focus);this.market.update(dt,focus);
+    this.central.update(focus);this.showcase.update(focus);this.scenery.update(focus, dt);this.cast.update(dt, focus);this.life.update(dt, focus, this.cars);this.market.update(dt,focus);
     this.clusters.update(focus);
     // Nearest audible AI car, without the per-frame filter+sort allocation.
     let audible: VehicleController | undefined;
@@ -476,6 +561,23 @@ export class Game {
       if (storyEvent === 'failed') this.ui.toast('Time ran out. Retry Kabir’s Evening Run in DelhiOS.');
       if (storyEvent === 'completed') { this.mission.cash += this.story.reward; this.saveProgress(); this.ui.toast(`Kabir: Delivered. ₹${this.story.reward} added. Explore the connected NCR world.`); }
 
+      // Phase 2 — the mission framework runs on the same step. The car
+      // observation (speed/steering/acceleration/impact) is the CargoCare
+      // sample too; the busted flag comes from the 10 Hz wanted block.
+      const fwEvent = this.framework.update(step, {
+        position: this.car.driving ? this.car.position : this.player.position,
+        driving: this.car.driving,
+        kmh: this.car.driving ? this.car.kmh : this.player.speed * 3.6,
+        speed: this.car.driving ? this.car.speed : this.player.speed,
+        steering: this.car.steering,
+        acceleration: this.car.acceleration,
+        impact: this.car.impact,
+        busted: this.missionBusted,
+      });
+      this.missionBusted = false;
+      if (fwEvent === 'objective') this.ui.toast(this.framework.activeObjective?.title ?? 'Objective complete');
+      if (fwEvent === 'completed' || fwEvent === 'failed') this.applyMissionResult();
+
       if (this.mission.update(this.car.driving ? this.car.position : this.player.position, !this.car.driving)) {
         this.saveProgress(); this.ui.toast('Parcel delivered. ₹750 added to your Delhi Wallet.'); this.refreshUI();
       }
@@ -504,7 +606,7 @@ export class Game {
       const policeIdx = this.traffic.policeIndices();
       const nearestPursuer = policeIdx.length ? Math.min(...policeIdx.map(i => distance(this.traffic.cars[i].position, focus))) : Infinity;
       const outcome = this.wanted.update(0.1, { hidden: nearestPursuer > 60, speedKmh: this.car.driving ? this.car.kmh : this.player.speed * 3.6, nearestPursuerM: nearestPursuer });
-      if (outcome === 'busted') { this.ui.toast('Busted! The police caught up — wanted level cleared.'); this.wanted.clearStatus(); }
+      if (outcome === 'busted') { this.ui.toast('Busted! The police caught up — wanted level cleared.'); this.wanted.clearStatus(); this.missionBusted = true; }
       else if (outcome === 'escaped') { this.ui.toast('You lost them. Wanted level cleared.'); this.wanted.clearStatus(); }
       this.traffic.setPolice(this.wanted.pursuers, this.wanted.pursuers > 0 ? { ...focus } : null);
       const frames=this.metrics.percentiles,info=this.renderer.info;
@@ -527,18 +629,23 @@ export class Game {
     for (const c of this.cars) if (c !== this.car) out.push(c.collider);
     return out;
   }
-  /** Other cars + Market Lane pedestrians, for player/car collision. */
+  /** Other cars + Market Lane pedestrians + story cast + ambient animals,
+   * for player/car collision. Cast/animal colliders are cached arrays. */
   private stepSolidsWithPeople(): Solid[] {
     const out = this.otherCars();
     this.people.fillColliders(out);
+    for (const s of this.castColliders) out.push(s);
+    for (const s of this.lifeColliders) out.push(s);
     return out;
   }
-  /** Fleet (including the driven car) + pedestrians + the on-foot player
-   * solid when not driving, for traffic's obstacle set. */
+  /** Fleet (including the driven car) + pedestrians + cast + animals + the
+   * on-foot player solid when not driving, for traffic's obstacle set. */
   private trafficObstacles(): Solid[] {
     const out = this.stepObstacles; out.length = 0;
     for (const c of this.fleet) out.push(c.collider);
     this.people.fillColliders(out);
+    for (const s of this.castColliders) out.push(s);
+    for (const s of this.lifeColliders) out.push(s);
     if (!this.car.driving) { this.pedestrianSolid.x = this.player.position.x; this.pedestrianSolid.z = this.player.position.z; out.push(this.pedestrianSolid); }
     return out;
   }
@@ -551,6 +658,39 @@ export class Game {
       if (d < nearest) { nearest = d; best = i; }
     });
     this.selected = best; this.interaction.car = this.car;
+  }
+  private saveMissions(): void {
+    if (!this.saveWritable) return;
+    try { saveMissionSave(localStorage, this.framework.toSave()); } catch { /* missions keep the last good save */ }
+  }
+  /**
+   * Phase 2 — apply a mission result exactly once. Completion pays into
+   * the Delhi Wallet (the existing `cash` field — no second currency),
+   * records the local-best care for the finish card, and flags the
+   * first-car unlock on chain completion. Failure pays nothing.
+   */
+  private applyMissionResult(): void {
+    const result: MissionResult | null = this.framework.lastResult;
+    if (!result) return;
+    if (result.completed) {
+      this.mission.cash += result.payout;
+      try { recordBest(localStorage, result.missionId, result.care, result.careTitle); } catch { /* bests are a bonus */ }
+      const record = this.framework.recordOf(result.missionId);
+      this.lastFinish = {
+        jobId: result.missionId, jobName: result.title,
+        routeLabel: `${result.giver} · Delivery Boy · Act 1`,
+        extra: false, extraLabel: '',
+        condition: result.care, title: result.careTitle, explanation: result.explanation,
+        base: result.baseReward, extraReward: 0, care: result.careBonus, total: result.payout,
+        replay: (record?.bestTimeSeconds ?? result.elapsedSeconds) < result.elapsedSeconds,
+      };
+      if (result.chainComplete && !this.framework.firstCarUnlocked) {
+        this.framework.firstCarUnlocked = true;
+      }
+    }
+    this.saveMissions(); this.saveProgress();
+    this.ui.showMissionResult(result);
+    this.refreshUI();
   }
   private saveProgress(): void {
     if (!this.saveWritable) { this.saveAvailable = false; return; }
@@ -660,7 +800,7 @@ export class Game {
   dispose(): void {
     if (this.disposed) return; this.disposed = true;
     this.headlights.dispose(); this.effects.dispose(); this.postGrade.dispose();
-    this.audio.dispose();this.people.dispose();this.populations.forEach(p=>p.dispose());this.playerView.dispose();this.fleetViews.forEach(v=>v.dispose());this.trafficViews.forEach(v=>v.dispose());this.interaction.cancel();cancelAnimationFrame(this.frameId); this.abort.abort(); this.input.dispose(); this.ui.dispose();
+    this.audio.dispose();this.people.dispose();this.cast.dispose();this.life.dispose();this.populations.forEach(p=>p.dispose());this.playerView.dispose();this.fleetViews.forEach(v=>v.dispose());this.trafficViews.forEach(v=>v.dispose());this.interaction.cancel();cancelAnimationFrame(this.frameId); this.abort.abort(); this.input.dispose(); this.ui.dispose();
     const skeletons=new Set<THREE.Skeleton>();
     const geometries = new Set<THREE.BufferGeometry>(), materials = new Set<THREE.Material>(), textures = new Set<THREE.Texture>();
     this.scene.traverse(object => {
