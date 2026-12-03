@@ -10,6 +10,9 @@
  *
  * The game pauses while the phone is open — that is Game's frame loop
  * (it returns early while `phone` is true), not this module.
+ *
+ * Phase 5 adds the Act 3 caller — Vicky, the rival whose parcel went
+ * to the wrong man — whose call is the tr-02 briefing.
  */
 
 export type PhoneTab = 'missions' | 'contacts' | 'map' | 'wanted' | 'garage';
@@ -47,6 +50,7 @@ export const PHONE_CONTACTS: readonly PhoneContact[] = [
   { name: 'Arjun', role: 'Friend · Gurugram', note: 'Lives by IFFCO Chowk. Never on time, always hungry.' },
   { name: 'Sameer', role: 'Friend · Noida', note: 'Sector 18. Brings the playlist, forgets the snacks.' },
   { name: 'Ayaan', role: 'The groom · Getting married Saturday', note: 'You are driving the baraat. Do not be late.' },
+  { name: 'Vicky', role: 'Rival · MG Road', note: 'Runs the crew whose parcel went to the wrong man. Do not keep him waiting.' },
 ];
 
 export function isPhoneTab(value: unknown): value is PhoneTab {

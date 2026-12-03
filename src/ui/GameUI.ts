@@ -30,6 +30,8 @@ import { formatClock, presetForMinutes } from '../systems/GameClock';
 import type { MissionFramework, MissionResult } from '../systems/MissionFramework';
 import { DELIVERY_BOY_CHAIN, FIRST_CAR_NAME } from '../systems/DeliveryBoyChain';
 import { ACT2_CHAINS, nextAct2Offered, act2LockReason } from '../systems/Act2Chains';
+import { ACT3_CHAINS, nextTroubleOffered, troubleLockReason } from '../systems/Act3Chains';
+import type { StreetRace } from '../systems/StreetRaces';
 
 /** HUD glyph per time-of-day preset. */
 export const TIME_OF_DAY_GLYPHS: Record<TimeOfDayPreset, string> = { morning: '☀', evening: '◐', dusk: '◐', night: '☾' };
@@ -50,7 +52,9 @@ function speedoDial(): string {
 
 interface UIActions { journey:()=>void; start:()=>void; phone:()=>void; phoneTab:(tab:PhoneTab)=>void; pause:()=>void; interact:()=>void; accept:()=>void; story:()=>void; cancelStory:()=>void; deliveryBoy:()=>void; act2:()=>void; downloadCard:()=>void; dismissResult:()=>void; quality:()=>void; timeOfDay:()=>void; recover:()=>void; sensitivity:(kind:'steeringSensitivity'|'cameraSensitivity',value:number)=>void; buy:()=>void; pay:()=>void; closeShop:()=>void; supply:()=>void; cancelSupply:()=>void; receive:()=>void; receiveGoods:()=>void; cancelGoods:()=>void; exitPhoto:()=>void; audio:()=>void; volume:(value:number)=>void; musicVolume:(value:number)=>void; waypoint:(point:Point)=>void; clearWaypoint:()=>void;
   /** Phase 3 — taxi job loop, garage, goods extra. */
-  taxiAccept:()=>void; taxiCancel:()=>void; garageBuy:(carId:string)=>void; garageSelect:(carId:string)=>void; garageUpgrade:(carId:string,kind:'engine'|'handling')=>void; garageRoute:(carId:string)=>void; goodsExtraAccept:()=>void; goodsExtraDecline:()=>void }
+  taxiAccept:()=>void; taxiCancel:()=>void; garageBuy:(carId:string)=>void; garageSelect:(carId:string)=>void; garageUpgrade:(carId:string,kind:'engine'|'handling')=>void; garageRoute:(carId:string)=>void; goodsExtraAccept:()=>void; goodsExtraDecline:()=>void;
+  /** Phase 5 — Act 3, street races, goods replay. */
+  act3:()=>void; raceAccept:()=>void; goodsReplay:()=>void }
 
 const phoneIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M10 18h4"/></svg>';
 
@@ -106,6 +110,8 @@ export class GameUI {
           <div class="app-heading"><span>↗ Missions</span><small>DELIVERY BOY · ACT 1</small></div><ul class="phone-mission-list" data-phone-missions></ul>
           <div class="app-heading"><span>↗ Delivery Boy</span><small>CHAIN 1 · 8 MISSIONS</small></div><article class="activity-card"><h3>Delivery Boy · Act 1</h3><p data-delivery-boy>Open DelhiOS to see the next delivery.</p><button class="primary" data-action="deliveryBoy">Accept next delivery →</button></article>
           <div class="app-heading"><span>↗ Act 2 · Party & Shaadi</span><small>CHAINS 2–4 · PARTY · BEER RUN · SHAADI</small></div><article class="activity-card"><h3>Party Night · Act 2</h3><p data-act2>Open DelhiOS to see the next Act 2 mission.</p><button class="primary" data-action="act2">Accept next Act 2 mission →</button></article>
+          <div class="app-heading"><span>↗ Act 3 · Trouble</span><small>CHAIN 5 · WANTED · CHASES · FINALE</small></div><article class="activity-card"><h3>Trouble · Act 3</h3><p data-act3>Open DelhiOS to see the next Trouble mission.</p><button class="primary" data-action="act3">Accept next Trouble mission →</button></article>
+          <div class="app-heading"><span>↗ Street races</span><small>SIDE ACTIVITY · CP NIGHT · NH-48 DRAG</small></div><article class="activity-card"><h3>Street races</h3><p data-race-status>Beat Vicky’s pace around the Inner Circle or down NH-48. Win pays every time.</p><button class="primary" data-action="raceAccept">Accept next race →</button></article>
           <div class="app-heading"><span>↗ Goods delivery</span><small>LOCAL JOBS</small></div><article class="activity-card"><h3 data-goods-title>No goods job yet</h3><p data-goods-status>Accept a prepared order at a cluster shop — flowers or cake — and hand it over at the destination counter.</p><button class="primary" data-action="receiveGoods" hidden>Confirm handover</button><button class="cancel-job" data-action="cancelGoods" hidden>Cancel goods delivery</button><button class="primary" data-action="goodsExtraAccept" hidden>Take the extra · +₹150</button><button class="cancel-job" data-action="goodsExtraDecline" hidden>Skip the extra</button></article>
           <div class="app-heading"><span>↗ Taxi</span><small>OPTIONAL JOB · NEVER FORCED</small></div><article class="activity-card"><h3>Taxi · Delhi Cabs</h3><p data-taxi-status>Pick up passengers, drop them off, earn steady money. One job at a time — take it when you want, ignore it when you don't.</p><button class="primary" data-action="taxiAccept">Accept taxi job →</button><button class="cancel-job" data-action="taxiCancel" hidden>Cancel taxi job</button></article>
           <div class="app-heading"><span>↗ City Stories</span><small>CHAPTER 01</small></div><article class="activity-card"><span class="story-tag" data-story-name>KABIR’S EVENING RUN</span><h3 data-story-description>One evening. Three stops.</h3><p data-story-status>Collect paperwork, cross the circle and finish a handover on foot. 4 minutes · ₹1,200.</p><button class="primary" data-action="story">Start chapter →</button><p>Kabir’s Regional Dispatch: Delhi pickup → Gurugram delivery. 12 minutes · ₹2,400. All three regions remain open for exploration.</p><button class="cancel-job" data-action="journey">Start regional dispatch →</button><button class="cancel-job" data-action="cancelStory" hidden>Abandon chapter</button></article>
@@ -125,7 +131,7 @@ export class GameUI {
         <button class="graphics-button" data-action="audio">Sound: On</button><label>Sound volume <input aria-label="Sound volume" data-volume type="range" min="0" max="1" step="0.05" value="0.35"></label><label>Music volume <input aria-label="Music volume" data-music-volume type="range" min="0" max="1" step="0.05" value="0.5"></label><small data-render-stats aria-label="Rolling render statistics">Drive to collect frame statistics.</small><div class="control-settings"><label for="steering-sensitivity">Steering sensitivity <output data-steering-value>1.0×</output></label><input id="steering-sensitivity" type="range" min="0.5" max="1.5" step="0.1" value="1" data-setting="steeringSensitivity"><label for="camera-sensitivity">Camera sensitivity <output data-camera-value>1.0×</output></label><input id="camera-sensitivity" type="range" min="0.5" max="1.5" step="0.1" value="1" data-setting="cameraSensitivity"></div>
         <p class="recovery-note" id="recovery-policy">Stuck? Recovery is free. Your nearby car returns to a clear road.<br>Active jobs are cancelled without payout. Earned money is kept.</p><button class="graphics-button" data-action="recover" aria-describedby="recovery-policy">Recover to a clear road · Free</button><p data-recovery-status role="status"></p>
         <button class="primary" data-action="pause">Back to the city →</button></div></section>
-      <section class="shop-modal" hidden role="dialog" aria-modal="true" aria-label="Neighborhood interaction"><div><span class="eyebrow">LIVING DELHI · GAME CURRENCY ONLY</span><h2 data-shop-title></h2><p data-shop-copy></p><button class="primary" data-action="buy" hidden>Order drink</button><button class="primary" data-action="pay" hidden>Confirm fictional UPI payment</button><button class="graphics-button" data-action="supply" hidden>Help with the fruit supply · ₹650</button><button class="graphics-button" data-action="closeShop">Back to the street</button></div></section>
+      <section class="shop-modal" hidden role="dialog" aria-modal="true" aria-label="Neighborhood interaction"><div><span class="eyebrow">LIVING DELHI · GAME CURRENCY ONLY</span><h2 data-shop-title></h2><p data-shop-copy></p><button class="primary" data-action="buy" hidden>Order drink</button><button class="primary" data-action="pay" hidden>Confirm fictional UPI payment</button><button class="graphics-button" data-action="supply" hidden>Help with the fruit supply · ₹650</button><button class="graphics-button" data-action="goodsReplay" hidden>Replay goods run · ₹0 practice</button><button class="graphics-button" data-action="closeShop">Back to the street</button></div></section>
       <section class="photo-overlay" hidden aria-label="Photo stop"><div><span class="eyebrow">PHOTO STOP</span><h2 data-photo-title>Viewpoint</h2><p>HUD hidden. Take your screenshot, then exit.</p><button class="primary" data-action="exitPhoto">Exit photo stop →</button></div></section>
       <section class="mission-result" hidden role="dialog" aria-label="Mission result"><div><span class="eyebrow" data-result-eyebrow>DELIVERY COMPLETE</span><h2 data-result-title></h2><p class="result-stars" data-result-stars></p><p data-result-lines></p><button class="primary" data-action="downloadCard">Download finish card · PNG</button><button class="graphics-button" data-action="dismissResult">Continue driving →</button></div></section>`;
     const options = { signal: this.abort.signal };
@@ -147,6 +153,9 @@ export class GameUI {
         case 'cancelStory': actions.cancelStory(); break;
         case 'deliveryBoy': actions.deliveryBoy(); break;
         case 'act2': actions.act2(); break;
+        case 'act3': actions.act3(); break;
+        case 'raceAccept': actions.raceAccept(); break;
+        case 'goodsReplay': actions.goodsReplay(); break;
         case 'downloadCard': actions.downloadCard(); break;
         case 'dismissResult': actions.dismissResult(); break;
         case 'buy': actions.buy(); break;
@@ -247,7 +256,7 @@ export class GameUI {
       else if (started) this.element<HTMLButtonElement>('[aria-label="Open DelhiOS phone"]').focus({ preventScroll: true });
     }
   }
-  update(player:PlayerController,car:VehicleController,interaction:InteractionSystem,mission:CourierMission,neighborhood:Neighborhood,saveAvailable:boolean,story:StoryMission,prompt?:string,locked=false,waypoint?:Point,framework?:MissionFramework,taxi?:TaxiJob):void {
+  update(player:PlayerController,car:VehicleController,interaction:InteractionSystem,mission:CourierMission,neighborhood:Neighborhood,saveAvailable:boolean,story:StoryMission,prompt?:string,locked=false,waypoint?:Point,framework?:MissionFramework,taxi?:TaxiJob,race?:StreetRace):void {
     const driving=car.driving,position=driving?car.position:player.position,region=regionAt(position);
     this.text('[data-region-title]',region==='delhi'?'Delhi · नई दिल्ली':regionLabels[region].split(' · ')[0]);
     this.text('[data-region-detail]',region==='delhi'&&position.x< -130?'Market Lane · बाज़ार गली':regionLabels[region]);this.text('[data-map-region]',regionLabels[region]);
@@ -294,8 +303,8 @@ export class GameUI {
     this.element('[data-action="goodsExtraDecline"]').hidden = !goodsExtraOffered;
     const goodsExtraPitch = goodsExtraOffered ? goodsJobById(neighborhood.goodsId ?? '')?.extra?.pitch : undefined;
     this.text('[data-goods-title]',goodsActive?neighborhood.goodsName:neighborhood.data.goodsDone.length?`Goods jobs complete · ${neighborhood.data.goodsDone.length}`:'No goods job yet');
-    this.text('[data-goods-status]',goodsExtraPitch ?? (goodsActive?(goodsReceipt?'At the handover counter — confirm the receipt in DelhiOS.':'Deliver the prepared order to the destination counter.'):neighborhood.data.goodsDone.length?`Completed: ${neighborhood.data.goodsDone.join(', ')}. Speak to a shop to find more work.`:'Accept a prepared order at a cluster shop — flowers or cake — and hand it over at the destination counter.'));
-    const busy=courier||story.active||supply||!!fwActive||!!taxi?.active;
+    this.text('[data-goods-status]',goodsExtraPitch ?? (goodsActive?(goodsReceipt?'At the handover counter — confirm the receipt in DelhiOS.':'Deliver the prepared order to the destination counter.'):neighborhood.data.goodsDone.length?`Completed: ${neighborhood.data.goodsDone.join(', ')}. Replay any finished run for ₹0 practice at its shop.`:'Accept a prepared order at a cluster shop — flowers or cake — and hand it over at the destination counter.'));
+    const busy=courier||story.active||supply||!!fwActive||!!taxi?.active||!!race?.active;
     this.element<HTMLButtonElement>('[data-action="accept"]').disabled=mission.state!=='available'||busy;
     this.text('[data-action="accept"]',mission.state==='completed'?'Delivery complete · ₹750 earned':courier?'Delivery in progress':'Accept delivery →');
     for(const action of ['story','journey'])this.element<HTMLButtonElement>(`[data-action="${action}"]`).disabled=busy;
@@ -329,6 +338,34 @@ export class GameUI {
     const act2Button = this.element<HTMLButtonElement>('[data-action="act2"]');
     act2Button.disabled = !!fwActive || !nextAct2 || busy;
     this.text('[data-action="act2"]', act2Done ? 'Act 2 complete ✓' : act2Active ? 'Act 2 mission in progress' : 'Accept next Act 2 mission →');
+    // Phase 5 — Act 3 card: next Trouble mission in story order, the
+    // lock reason while Act 2 is unfinished, or the Act 3 done line.
+    // Same button pattern as Delivery Boy and Act 2.
+    const nextTrouble = framework ? nextTroubleOffered(framework) : undefined;
+    const troubleDone = framework ? ACT3_CHAINS.every(c => framework.isChainComplete(c)) : false;
+    const troubleActive = !!fwActive && fwActive.chain === 'trouble';
+    this.text('[data-act3]', fwActive && troubleActive
+      ? `${fwActive.title} · ${framework!.activeObjective?.title ?? ''} · ${Math.ceil(framework!.activeRemaining)}s left`
+      : troubleDone
+        ? 'Act 3 complete — the last run is done, the city is yours! Replay any mission for stars.'
+        : nextTrouble
+          ? `${nextTrouble.def.title} · ${nextTrouble.def.giver} · ₹${nextTrouble.def.baseReward} · ${Math.ceil(nextTrouble.def.timeLimitSeconds / 60)} min`
+          : (framework ? troubleLockReason(framework) : undefined) ?? 'No Trouble missions right now.');
+    const act3Button = this.element<HTMLButtonElement>('[data-action="act3"]');
+    act3Button.disabled = !!fwActive || !nextTrouble || busy;
+    this.text('[data-action="act3"]', troubleDone ? 'Act 3 complete ✓' : troubleActive ? 'Trouble mission in progress' : 'Accept next Trouble mission →');
+    // Phase 5 — street race card: the next race in rotation, the live
+    // race while one runs, or the best time once a race is won.
+    const nextRace = race?.next;
+    const raceActive = !!race?.active && !!race.race;
+    this.text('[data-race-status]', raceActive && race!.race
+      ? `${race!.race.name} · checkpoint ${race!.checkpointIndex + 1}/${race!.race.checkpoints.length} · rival ${race!.race.rivalTimeSeconds}s · ${Math.ceil(race!.remaining)}s left`
+      : nextRace
+        ? `${nextRace.name} · starts at ${nextRace.startLabel} · rival ${nextRace.rivalTimeSeconds}s · win ₹${nextRace.reward}${race!.bestFor(nextRace.id) !== undefined ? ` · your best ${Math.round(race!.bestFor(nextRace.id)!)}s` : ''}`
+        : 'No races right now.');
+    const raceButton = this.element<HTMLButtonElement>('[data-action="raceAccept"]');
+    raceButton.disabled = !!fwActive || !nextRace || busy;
+    this.text('[data-action="raceAccept"]', raceActive ? 'Race in progress' : 'Accept next race →');
     this.text('[data-story-status]',story.active?`${story.index+1}/${story.steps.length} · ${story.step.title} · ${Math.ceil(story.remaining)}s remaining`:'Collect paperwork, cross the circle and finish on foot. 4 minutes · ₹1,200.');
     if(waypoint)this.text('[data-distance]',withVia(`${metres} m · Waypoint · Tap the map to move it`));
     this.element('[data-action="clearWaypoint"]').hidden=!waypoint;
@@ -381,6 +418,13 @@ export class GameUI {
     this.element<HTMLButtonElement>('[data-action="taxiAccept"]').hidden = state !== 'available' || !canAccept;
     this.element<HTMLButtonElement>('[data-action="taxiCancel"]').hidden = state === 'available';
   }
+  /** Phase 5 — street race card in the Missions tab (rendered on phone
+   * open; the Game owns the state). The button hides while a race runs
+   * or another job blocks it. */
+  setRaceCard(text: string, state: 'idle' | 'active', canAccept: boolean): void {
+    this.text('[data-race-status]', text);
+    this.element<HTMLButtonElement>('[data-action="raceAccept"]').hidden = state !== 'idle' || !canAccept;
+  }
   /**
    * Phase 2 — mission result card (stars, payout, time, care). Non-modal:
    * the payout is already applied; the player dismisses it and keeps
@@ -389,12 +433,16 @@ export class GameUI {
    */
   showMissionResult(result: MissionResult): void {
     const card = this.element('.mission-result');
-    this.text('[data-result-eyebrow]', result.completed ? (result.chainComplete ? 'CHAIN COMPLETE · DELIVERY BOY' : 'DELIVERY COMPLETE') : 'DELIVERY FAILED');
+    // Phase 5 fix — the old eyebrow and Baaz line claimed every chain
+    // completion was Delivery Boy (wrong for Act 2 already, and for the
+    // Act 3 finale). The Game already toasts the correct chain message
+    // (and the Baaz handover for Delivery Boy), so this card stays neutral.
+    this.text('[data-result-eyebrow]', result.completed ? (result.chainComplete ? 'CHAIN COMPLETE' : 'DELIVERY COMPLETE') : 'DELIVERY FAILED');
     this.text('[data-result-title]', result.title);
     this.text('[data-result-stars]', result.completed ? '★'.repeat(result.stars) + '☆'.repeat(3 - result.stars) : '—');
     const mins = Math.floor(result.elapsedSeconds / 60), secs = Math.round(result.elapsedSeconds % 60);
     this.text('[data-result-lines]', result.completed
-      ? `Payout ₹${result.payout.toLocaleString('en-IN')} (base ₹${result.baseReward} + care ₹${result.careBonus}) · ${mins}:${String(secs).padStart(2, '0')} · Care ${result.care}/100 · “${result.careTitle}”. ${result.explanation}${result.chainComplete ? ` Chain complete — the ${FIRST_CAR_NAME} is yours!` : ''}`
+      ? `Payout ₹${result.payout.toLocaleString('en-IN')} (base ₹${result.baseReward} + care ₹${result.careBonus}) · ${mins}:${String(secs).padStart(2, '0')} · Care ${result.care}/100 · “${result.careTitle}”. ${result.explanation}`
       : (result.failText ?? 'Delivery failed. No payout.'));
     this.element<HTMLButtonElement>('[data-action="downloadCard"]').hidden = !result.completed;
     card.hidden = false;
@@ -430,9 +478,9 @@ export class GameUI {
     this.element('.photo-overlay').hidden = !show;
     if (show && name) this.text('[data-photo-title]', name);
   }
-  shop(title:string,copy:string,buy=false,pay=false,supply=false,supplyLabel?:string):void {
+  shop(title:string,copy:string,buy=false,pay=false,supply=false,supplyLabel?:string,replay=false):void {
     this.element('.shop-modal').hidden=false;this.text('[data-shop-title]',title);this.text('[data-shop-copy]',copy);
-    for(const [action,show] of [['buy',buy],['pay',pay],['supply',supply]] as const)this.element(`[data-action="${action}"]`).hidden=!show;
+    for(const [action,show] of [['buy',buy],['pay',pay],['supply',supply],['goodsReplay',replay]] as const)this.element(`[data-action="${action}"]`).hidden=!show;
     if(supplyLabel)this.text('[data-action="supply"]',supplyLabel);else this.text('[data-action="supply"]','Help with the fruit supply · ₹650');
     this.element<HTMLButtonElement>(pay?'[data-action="pay"]':'[data-action="closeShop"]').focus();
   }

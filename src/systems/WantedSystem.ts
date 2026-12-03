@@ -29,6 +29,14 @@
  * escaped fires once when the level decays back to 0 after being wanted.
  * Both are minimal in v1: busted clears the level and the player keeps
  * playing (no jail sequence yet); escaped is a toast, not a reward.
+ *
+ * Phase 5 — heat floor. A chase mission can set a floor (2 on the
+ * highway chase, 3 on the finale): while the floor is set, decay stops
+ * at the floor — hiding sheds heat down to the floor, never below it,
+ * so the run is ended by outrunning, not by waiting. The floor is 0 by
+ * default, which is exactly v1 behaviour; the Game sets it on accept
+ * and clears it when the mission ends. A bust still clears the level
+ * to 0 (the mission fails with it, and the Game clears the floor).
  */
 
 export type WantedOffense = 'hitPedestrian' | 'hitCar' | 'speeding';
@@ -86,8 +94,22 @@ export class WantedSystem {
   private pinnedTime = 0;
   private escapedNotified = false;
   private lastOffenseAt = new Map<WantedOffense, number>();
+  /** Phase 5 — heat floor (0 = no floor, v1 behaviour). */
+  private heatFloorValue = 0;
 
   get level(): number { return this.levelValue; }
+  /** The level decay cannot go below while the floor is set. */
+  get heatFloor(): number { return this.heatFloorValue; }
+
+  /** Set the heat floor (clamped 0..5). 0 removes it. */
+  setHeatFloor(level: number): void {
+    this.heatFloorValue = Math.max(0, Math.min(WANTED_MAX_LEVEL, Math.floor(level)));
+  }
+
+  /** Remove the heat floor; decay can reach 0 again. */
+  clearHeatFloor(): void {
+    this.heatFloorValue = 0;
+  }
   get status(): WantedStatus { return this.statusValue; }
   /** Police cars pursuing right now (0 when clean). */
   get pursuers(): number {
@@ -139,12 +161,19 @@ export class WantedSystem {
       this.pinnedTime = 0;
     }
 
-    // Decay: hidden and slow (or on foot) sheds one level per window.
+    // Decay: hidden and slow (or on foot) sheds one level per window,
+    // down to the heat floor — never below it while the floor is set.
+    // Time hidden AT the floor does not bank: it must not shed two
+    // levels the moment the floor clears.
     if (this.levelValue > 0 && input.hidden && input.speedKmh < 15) {
-      this.hiddenTime += dt;
-      while (this.hiddenTime >= WANTED_DECAY_SECONDS && this.levelValue > 0) {
-        this.hiddenTime -= WANTED_DECAY_SECONDS;
-        this.levelValue -= 1;
+      if (this.levelValue > this.heatFloorValue) {
+        this.hiddenTime += dt;
+        while (this.hiddenTime >= WANTED_DECAY_SECONDS && this.levelValue > this.heatFloorValue) {
+          this.hiddenTime -= WANTED_DECAY_SECONDS;
+          this.levelValue -= 1;
+        }
+      } else {
+        this.hiddenTime = 0;
       }
       if (this.levelValue === 0 && !this.escapedNotified) {
         this.escapedNotified = true;

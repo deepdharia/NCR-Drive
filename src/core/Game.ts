@@ -51,14 +51,23 @@ import { trafficTargetCount } from '../systems/TrafficDensity';
 import { WantedSystem } from '../systems/WantedSystem';
 import { PhoneState } from '../systems/PhoneState';
 import type { PhoneTab } from '../systems/PhoneState';
-import { MissionFramework, loadMissionSave, saveMissionSave, freshMissionSave, HARD_IMPACT_SPEED } from '../systems/MissionFramework';
+import { MissionFramework, loadMissionSave, saveMissionSave, freshMissionSave, HARD_IMPACT_SPEED, CARE_STAR_THRESHOLD } from '../systems/MissionFramework';
 import type { MissionResult } from '../systems/MissionFramework';
 import { DELIVERY_BOY_CHAIN, FIRST_CAR_NAME } from '../systems/DeliveryBoyChain';
 import { SHAADI_MISSIONS } from '../systems/ShaadiChain';
 import {
-  ACT2_CHAINS, ALL_MISSION_DEFS, ACT2_CHAIN_BONUS, ACT2_CHAIN_COMPLETE_MESSAGE,
-  nextAct2Offered, act2LockReason, chainLabel, missionChain,
+  ACT2_CHAINS, ACT2_CHAIN_BONUS, ACT2_CHAIN_COMPLETE_MESSAGE,
+  nextAct2Offered, act2LockReason,
 } from '../systems/Act2Chains';
+import {
+  ACT3_CHAINS, ALL_STORY_MISSION_DEFS, TROUBLE_CHAIN_BONUS, TROUBLE_CHAIN_COMPLETE_MESSAGE,
+  nextTroubleOffered, troubleLockReason, storyChainLabel, storyMissionChain,
+} from '../systems/Act3Chains';
+import { Roadblock, heatFloorForMission } from '../systems/TroubleChase';
+import { StreetRace, loadRacesSave, saveRacesSave } from '../systems/StreetRaces';
+import { PhotoSpots, loadPhotosSave, savePhotosSave } from '../systems/PhotoSpots';
+import { ChaiStalls, loadChaiSave, saveChaiSave } from '../systems/ChaiStalls';
+import { DailyChallenges, dateKeyFor, loadDailiesSave, saveDailiesSave, freshDailiesSave } from '../systems/DailyChallenges';
 import { BeerCrates } from '../systems/BeerCrates';
 import { planBaraatCrowd, baraatTooFast } from '../systems/BaraatCrowd';
 import { loadBests, recordBest, payoffLines } from '../systems/Surprise';
@@ -138,7 +147,7 @@ export class Game {
   private modal=false;private shopIndex=0;private payment:number|undefined;
   private seated:string|undefined;private drinkTime=0;private standing=0;private consumedAtSeat=false;private rewardRetry=0;private handover=0;
   private waypoint?:Point;
-  private get jobBusy():boolean{return !!this.framework.active||this.story.active||this.mission.state==='active'||this.neighborhood.active||this.taxi.active;}
+  private get jobBusy():boolean{return !!this.framework.active||this.story.active||this.mission.state==='active'||this.neighborhood.active||this.taxi.active||this.race.active;}
   private saveAvailable = true;
   private saveWritable = true;
   private settings = defaultSettings();
@@ -163,6 +172,14 @@ export class Game {
   private beerCrates = new BeerCrates();
   private baraatFollowing = false;
   private baraatWarnTimer = 0;
+  /** Phase 5 — Trouble chase (heat floor + DND roadblock), street races,
+   * photo spots, chai stalls, daily challenges. Pure modules; the Game
+   * owns one instance of each and applies their events once. */
+  private roadblock = new Roadblock();
+  private race!: StreetRace;
+  private photos!: PhotoSpots;
+  private chai!: ChaiStalls;
+  private dailies!: DailyChallenges;
   /** Phase 1 — sustained-speeding timer (10 Hz block, seconds over the limit). */
   private speedTimer = 0;
   private ui: GameUI;
@@ -189,10 +206,17 @@ export class Game {
       // storage as ProgressStore); a bad or missing save starts fresh.
       let missionSave = freshMissionSave();
       try { missionSave = loadMissionSave(localStorage); } catch { /* fresh */ }
-      this.framework = new MissionFramework(ALL_MISSION_DEFS, missionSave);
+      this.framework = new MissionFramework(ALL_STORY_MISSION_DEFS, missionSave);
       this.saveProgress();
     } catch { this.saveAvailable = this.saveWritable = false; }
-    this.framework ??= new MissionFramework(ALL_MISSION_DEFS);
+    this.framework ??= new MissionFramework(ALL_STORY_MISSION_DEFS);
+    // Phase 5 — side activities restore from their own versioned keys
+    // (same storage as missions); a bad or missing save starts fresh,
+    // and a stale daily (yesterday's key) loads as a fresh day.
+    try { this.race = new StreetRace(loadRacesSave(localStorage)); } catch { this.race = new StreetRace(); }
+    try { this.photos = new PhotoSpots(loadPhotosSave(localStorage)); } catch { this.photos = new PhotoSpots(); }
+    try { this.chai = new ChaiStalls(loadChaiSave(localStorage)); } catch { this.chai = new ChaiStalls(); }
+    try { this.dailies = new DailyChallenges(loadDailiesSave(localStorage, dateKeyFor(new Date()))); } catch { this.dailies = new DailyChallenges(freshDailiesSave(dateKeyFor(new Date()))); }
     this.neighborhood ??= new Neighborhood({cash:this.mission.cash,neighborhood:freshNeighborhood()},next=>this.commitNeighborhood(next));
     // Phase 3 — the garage restores from the same save (a missing `garage`
     // key loads fresh); a Phase 2 chain completion already on record
@@ -313,6 +337,44 @@ export class Game {
         this.saveMissions(); this.saveProgress();
         this.ui.toast(`${def.title} — ${def.objectives[0].title} · ${Math.ceil(def.timeLimitSeconds / 60)} min on the clock.`);
       },
+      // Phase 5 — Act 3 (Trouble, the finale). Same one-button pattern
+      // as Act 2; the chase/finale missions run under a heat floor and
+      // the finale arms the DND roadblock. Missions with no floor pass
+      // 0, which is exactly WantedSystem v1 behaviour.
+      act3: () => {
+        if (this.jobBusy) return;
+        const next = nextTroubleOffered(this.framework);
+        if (!next) return;
+        const def = this.framework.accept(next.def.id);
+        if (!def) return;
+        if (def.startClockMinutes !== undefined) {
+          this.clock.setMinutes(def.startClockMinutes);
+          this.settings.timeOfDay = this.clock.preset;
+          this.settings.clockMinutes = this.clock.current;
+          this.applySettings();
+        }
+        this.wanted.setHeatFloor(heatFloorForMission(def.id));
+        if (def.id === 'tr-05-one-last-run') this.roadblock.arm();
+        this.phone = false; this.syncScreen();
+        this.saveMissions(); this.saveProgress();
+        this.ui.toast(`${def.title} — ${def.objectives[0].title} · ${Math.ceil(def.timeLimitSeconds / 60)} min on the clock.`);
+      },
+      // Phase 5 — street races (optional, never forced; jobBusy blocks
+      // it while any other job runs, and it blocks other jobs while active).
+      raceAccept: () => {
+        if (this.jobBusy) return;
+        const def = this.race.accept();
+        if (!def) return;
+        if (def.startClockMinutes !== undefined) {
+          this.clock.setMinutes(def.startClockMinutes);
+          this.settings.timeOfDay = this.clock.preset;
+          this.settings.clockMinutes = this.clock.current;
+          this.applySettings();
+        }
+        this.phone = false; this.syncScreen();
+        this.ui.toast(`${def.name} — first checkpoint in the gold marker · rival ${def.rivalTimeSeconds}s · win pays ₹${def.reward}.`);
+        this.refreshUI();
+      },
       downloadCard: () => {
         const record = this.lastFinish;
         if (!record) return;
@@ -374,6 +436,19 @@ export class Game {
         this.neighborhood.declineGoodsExtra();
         this.ui.toast(this.neighborhood.message);
         this.refreshUI();
+      },
+      // Phase 5 — goods replay surfacing: a finished goods job can be
+      // run again from its shop as a ₹0 practice run (the replay path
+      // is module-level in Neighborhood; this is only the button).
+      goodsReplay: () => {
+        const shop = this.clusterShop;
+        if (!shop?.goodsJob) return;
+        const job = goodsJobById(shop.goodsJob);
+        if (!job || this.jobBusy) return;
+        if (!this.neighborhood.acceptGoods(job, true)) return;
+        this.goodsCare.reset();
+        this.closeShop();
+        this.ui.toast(this.neighborhood.message);
       },
       accept: () => {
         if (!this.jobBusy && this.mission.accept()) { this.phone = false; this.syncScreen(); this.ui.toast('Parcel collected. Follow DelhiNav and deliver on foot.'); }
@@ -457,6 +532,9 @@ export class Game {
       this.ui.recoveryStatus('No clear recovery space. Resume and move a blocking car, then try again.'); return;
     }
     this.framework.cancel(); this.saveMissions();
+    // Phase 5 — a recovery ends a chase too: the heat floor, the
+    // roadblock and any live race are cleared with the mission.
+    this.wanted.clearHeatFloor(); this.roadblock.disarm(); this.race.cancel();
     this.people.clearBaraat(); this.baraatFollowing = false;
     this.interaction.cancel();this.stand(true);this.input.reset(); this.input.reverse = false; this.interaction.message = '';
     this.circuit=undefined;this.exitPhotoMode(true);
@@ -493,6 +571,16 @@ export class Game {
     // Phase 3 — garage + taxi live in the phone too; both re-render on
     // open and after every garage/taxi action (the sim is paused here).
     this.ui.setGarage(this.garageView(), this.mission.cash);    this.ui.setTaxiCard(this.taxiCardText(), this.taxi.state, !this.jobBusy);
+    // Phase 5 — street races live in the phone too; re-rendered on open
+    // (the sim is paused here, like the garage and taxi cards).
+    this.ui.setRaceCard(this.raceCardText(), this.race.state, !this.jobBusy);
+  }
+  private raceCardText(): string {
+    const race = this.race;
+    if (race.state === 'active' && race.race) return `${race.race.name} · checkpoint ${race.checkpointIndex + 1}/${race.race.checkpoints.length} · rival ${race.race.rivalTimeSeconds}s · ${Math.ceil(race.remaining)}s left.`;
+    const next = race.next;
+    const best = race.bestFor(next.id);
+    return `${next.name} · starts at ${next.startLabel} · rival ${next.rivalTimeSeconds}s · win ₹${next.reward}${best !== undefined ? ` · your best ${Math.round(best)}s` : ''} · ${race.wins} win${race.wins === 1 ? '' : 's'} so far.`;
   }
   /** Phase 3 — one garage row per roster car, with its parked location. */
   private garageView(): (GarageCarView & { parked: string })[] {
@@ -536,11 +624,25 @@ export class Game {
         const reason = act2LockReason(fw);
         if (reason) lines.push(reason);
       }
+      // Phase 5 — the next Trouble mission in story order, its briefing,
+      // the lock reason while Act 2 is unfinished, or the Act 3 done line.
+      const nextTrouble = nextTroubleOffered(fw);
+      if (nextTrouble) {
+        lines.push(`${nextTrouble.def.title} — ${nextTrouble.def.giver} · ₹${nextTrouble.def.baseReward} · ${Math.ceil(nextTrouble.def.timeLimitSeconds / 60)} min · Accept below`);
+        lines.push(nextTrouble.def.briefing);
+      } else if (ACT3_CHAINS.every(c => fw.isChainComplete(c))) {
+        lines.push('Act 3 complete — the last run is done, the city is yours! Replay any Trouble mission for stars.');
+      } else {
+        const reason = troubleLockReason(fw);
+        if (reason) lines.push(reason);
+      }
     }
+    // Phase 5 — side quests, always visible: photos, chai stalls, today.
+    lines.push(`Side quests — Photos ${this.photos.count}/${this.photos.total} · Chai stalls ${this.chai.count}/${this.chai.total} · ${this.dailies.describe()}`);
     if (this.taxi.active) {
       lines.push(this.taxiCardText());
     }
-    for (const def of ALL_MISSION_DEFS) {
+    for (const def of ALL_STORY_MISSION_DEFS) {
       const record = fw.recordOf(def.id);
       if (record?.status === 'completed') {
         lines.push(`${def.title} — ${'★'.repeat(record.stars)}${'☆'.repeat(3 - record.stars)} · best ${Math.round(record.bestTimeSeconds ?? 0)}s`);
@@ -617,11 +719,11 @@ export class Game {
     this.selectNearbyCar();
     const focus=this.car.driving?this.car.position:this.player.position;
     if(this.waypoint&&distance(focus,this.waypoint)<15){this.waypoint=undefined;vibrateTap();this.ui.toast('Waypoint reached.');}
-    const target = this.waypoint??(this.framework.activeObjective?.target ?? (this.taxi.active ? this.taxi.target : (this.story.active ? this.story.step.target : this.mission.state==='active'?COURIER_TARGET:this.neighborhood.active?(this.neighborhood.activeTarget??MARKET):MARKET)));
+    const target = this.waypoint??(this.framework.activeObjective?.target ?? (this.race.active && this.race.target ? this.race.target : (this.taxi.active ? this.taxi.target : (this.story.active ? this.story.step.target : this.mission.state==='active'?COURIER_TARGET:this.neighborhood.active?(this.neighborhood.activeTarget??MARKET):MARKET))));
     this.district.delivery.visible = distance(target,this.car.driving?this.car.position:this.player.position)>20 || this.jobBusy;
     this.district.delivery.position.set(target.x, 0, target.z);
 
-    this.ui.update(this.player, this.car, this.interaction, this.mission, this.neighborhood, this.saveAvailable, this.story,this.contextPrompt(),this.interaction.busy||this.handover>0,this.waypoint,this.framework,this.taxi);
+    this.ui.update(this.player, this.car, this.interaction, this.mission, this.neighborhood, this.saveAvailable, this.story,this.contextPrompt(),this.interaction.busy||this.handover>0,this.waypoint,this.framework,this.taxi,this.race);
     this.ui.setClockTime(this.clock.current);
     this.ui.setWanted(this.wanted.level, this.wanted.status);
   }
@@ -737,6 +839,30 @@ export class Game {
         if (broke > 0) this.ui.toast(`A bottle broke! ${this.beerCrates.intact}/12 left — drive it like glass.`);
       }
 
+      // Phase 5 — street races run on the same step. Checkpoint splits
+      // compare against the rival pace; the finish pays once, on the
+      // `finished` event, and only for a win (a loss pays nothing).
+      const raceEvent = this.race.update(step, focus, this.car.driving);
+      if (raceEvent === 'checkpoint' && this.race.lastCheckpoint) {
+        const cp = this.race.lastCheckpoint;
+        this.ui.toast(`Checkpoint ${cp.index + 1}/${cp.total} — ${cp.aheadSeconds >= 0 ? `${cp.aheadSeconds}s ahead of` : `${-cp.aheadSeconds}s behind`} Vicky's pace.`);
+      }
+      if (raceEvent === 'finished' && this.race.lastResult) {
+        const result = this.race.lastResult;
+        if (result.won) {
+          this.mission.cash = applyDelta(this.mission.cash, result.reward);
+          const dailyReward = this.dailies.record('race-win');
+          if (dailyReward > 0) this.mission.cash = applyDelta(this.mission.cash, dailyReward);
+          this.saveProgress(); this.saveSide();
+          this.ui.toast(`${result.name} — you beat Vicky's ${result.rivalTimeSeconds}s in ${Math.round(result.elapsedSeconds)}s! ₹${result.reward} added${dailyReward > 0 ? ` · daily challenge done (+₹${dailyReward})` : ''}${result.newBest ? ' · new best!' : ''}`);
+        } else {
+          this.saveSide();
+          this.ui.toast(`${result.name} — ${Math.round(result.elapsedSeconds)}s, rival pace was ${result.rivalTimeSeconds}s. Run it again from DelhiOS.`);
+        }
+        this.refreshUI();
+      }
+      if (raceEvent === 'timeout') { this.ui.toast('Race over — the clock beat you. Run it again from DelhiOS.'); this.refreshUI(); }
+
       // Phase 3 — goods-run cargo care samples the same driven-car
       // observation as the framework (only while a goods run is live);
       // the care bonus rides into confirmGoods at handover.
@@ -749,8 +875,11 @@ export class Game {
       if (taxiEvent === 'boarded') this.ui.toast(`Passenger aboard — ${this.taxi.destination.name} · ₹${this.taxi.fare} fare · ${Math.ceil(this.taxi.remaining)}s on the clock.`);
       if (taxiEvent === 'delivered') {
         this.mission.cash = applyDelta(this.mission.cash, this.taxi.lastReward);
-        this.saveProgress();
-        this.ui.toast(`Fare paid · ₹${this.taxi.lastReward} (${this.taxi.lastRating}★ passenger) added to your Delhi Wallet.`);
+        // Phase 5 — a taxi trip counts toward today's daily, if it is one.
+        const dailyReward = this.dailies.record('taxi-trip');
+        if (dailyReward > 0) this.mission.cash = applyDelta(this.mission.cash, dailyReward);
+        this.saveProgress(); this.saveSide();
+        this.ui.toast(`Fare paid · ₹${this.taxi.lastReward} (${this.taxi.lastRating}★ passenger) added to your Delhi Wallet.${dailyReward > 0 ? ` Daily challenge done (+₹${dailyReward}).` : ''}`);
         this.refreshUI();
       }
       if (taxiEvent === 'timeout') { this.ui.toast('The passenger gave up and walked away — no fare.'); this.refreshUI(); }
@@ -804,6 +933,28 @@ export class Game {
         this.baraatWarnTimer -= 0.1;
         if (this.baraatWarnTimer <= 0) { this.baraatWarnTimer = 5; this.ui.toast('Slow down — the baraat dances beside you, not behind you.'); }
       } else this.baraatWarnTimer = 0;
+      // Phase 5 — Trouble roadblock (one-shot warning on the finale),
+      // photo spots (a stop inside the radius collects) and chai stalls
+      // (drive-by). All cheap distance checks at 10 Hz; nothing here
+      // allocates in the step loop.
+      if (this.roadblock.check(focus, this.wanted.level)) this.ui.toast('Roadblock on the DND — cut across to the back route by Crumb & Co., do not stop!');
+      const spot = this.photos.check(focus, this.car.driving ? this.car.kmh : this.player.speed * 3.6);
+      if (spot) {
+        const dailyReward = this.dailies.record('photo');
+        if (dailyReward > 0) { this.mission.cash = applyDelta(this.mission.cash, dailyReward); this.saveProgress(); }
+        this.saveSide();
+        this.ui.toast(`Photo collected — ${spot.name} (${this.photos.count}/${this.photos.total}). Frame the shot in photo mode.${dailyReward > 0 ? ` Daily challenge done (+₹${dailyReward}).` : ''}`);
+        this.refreshUI();
+      }
+      const stall = this.chai.check(focus, this.car.driving);
+      if (stall) {
+        if (stall.milestoneReward > 0) { this.mission.cash = applyDelta(this.mission.cash, stall.milestoneReward); this.saveProgress(); }
+        const dailyReward = this.dailies.record('chai');
+        if (dailyReward > 0) { this.mission.cash = applyDelta(this.mission.cash, dailyReward); this.saveProgress(); }
+        this.saveSide();
+        this.ui.toast(`Chai stall ${stall.count}/${this.chai.total}${stall.milestoneReward > 0 ? ` — milestone! +₹${stall.milestoneReward}.` : '.'}${dailyReward > 0 ? ` Daily challenge done (+₹${dailyReward}).` : ''}`);
+        this.refreshUI();
+      }
       const frames=this.metrics.percentiles,info=this.renderer.info;
       this.ui.renderStats(`Frame ms p50 ${frames.p50.toFixed(1)} / p95 ${frames.p95.toFixed(1)} · ${info.render.calls} draws · ${info.render.triangles} triangles · ${info.memory.geometries} geometries / ${info.memory.textures} textures`);
       const ceiling = resolvedQuality(this.settings), current = this.autoQualityTier ?? ceiling;
@@ -866,6 +1017,14 @@ export class Game {
     if (!this.saveWritable) return;
     try { saveMissionSave(localStorage, this.framework.toSave()); } catch { /* missions keep the last good save */ }
   }
+  /** Phase 5 — persist the side-activity saves (own versioned keys). */
+  private saveSide(): void {
+    if (!this.saveWritable) return;
+    try { saveRacesSave(localStorage, this.race.toSave()); } catch { /* side saves keep the last good state */ }
+    try { savePhotosSave(localStorage, this.photos.toSave()); } catch { /* side saves keep the last good state */ }
+    try { saveChaiSave(localStorage, this.chai.toSave()); } catch { /* side saves keep the last good state */ }
+    try { saveDailiesSave(localStorage, this.dailies.toSave()); } catch { /* side saves keep the last good state */ }
+  }
   /**
    * Phase 2 — apply a mission result exactly once. Completion pays into
    * the Delhi Wallet (the existing `cash` field — no second currency),
@@ -875,14 +1034,14 @@ export class Game {
   private applyMissionResult(): void {
     const result: MissionResult | null = this.framework.lastResult;
     if (!result) return;
-    const chain = missionChain(result.missionId);
+    const chain = storyMissionChain(result.missionId);
     if (result.completed) {
       this.mission.cash += result.payout;
       try { recordBest(localStorage, result.missionId, result.care, result.careTitle); } catch { /* bests are a bonus */ }
       const record = this.framework.recordOf(result.missionId);
       this.lastFinish = {
         jobId: result.missionId, jobName: result.title,
-        routeLabel: `${result.giver} · ${chainLabel(chain ?? '')}`,
+        routeLabel: `${result.giver} · ${storyChainLabel(chain ?? '')}`,
         extra: false, extraLabel: '',
         condition: result.care, title: result.careTitle, explanation: result.explanation,
         base: result.baseReward, extraReward: 0, care: result.careBonus, total: result.payout,
@@ -898,12 +1057,21 @@ export class Game {
       }
       // Phase 4 — Act 2 chain completion pays its one-time bonus into
       // the same wallet (the framework fires the result exactly once,
-      // so the bonus can never pay twice).
+      // so the bonus can never pay twice). Phase 5 — the same rule
+      // pays the Trouble bonus (₹3,500) on the Act 3 finale.
       if (result.chainComplete && chain && chain !== DELIVERY_BOY_CHAIN) {
-        const bonus = ACT2_CHAIN_BONUS[chain] ?? 0;
+        const bonus = ACT2_CHAIN_BONUS[chain] ?? TROUBLE_CHAIN_BONUS[chain] ?? 0;
         if (bonus > 0) {
           this.mission.cash = applyDelta(this.mission.cash, bonus);
-          this.ui.toast(ACT2_CHAIN_COMPLETE_MESSAGE[chain] ?? `Chain complete — bonus ₹${bonus}.`);
+          this.ui.toast(ACT2_CHAIN_COMPLETE_MESSAGE[chain] ?? TROUBLE_CHAIN_COMPLETE_MESSAGE[chain] ?? `Chain complete — bonus ₹${bonus}.`);
+        }
+      }
+      // Phase 5 — a clean finish (care 85+) counts toward today's daily.
+      if (result.completed && result.care >= CARE_STAR_THRESHOLD) {
+        const dailyReward = this.dailies.record('clean-delivery');
+        if (dailyReward > 0) {
+          this.mission.cash = applyDelta(this.mission.cash, dailyReward);
+          this.ui.toast(`Daily challenge done — clean deliveries +₹${dailyReward}.`);
         }
       }
       // Phase 3 — the fragile-cake run IS the Surprise: the Halwai
@@ -918,11 +1086,18 @@ export class Game {
         this.ui.toast(`Crates delivered — ${this.beerCrates.intact}/12 bottles intact.`);
       }
     }
+    // Phase 5 — the heat floor and the roadblock never survive the
+    // Trouble mission that set them, completed or failed.
+    if (chain === 'trouble') {
+      this.wanted.clearHeatFloor();
+      this.roadblock.disarm();
+    }
     // Phase 4 — the baraat crowd leaves with the mission, completed or failed.
     if (result.missionId === 'sh-02-baraat') {
       this.people.clearBaraat();
       this.baraatFollowing = false;
     }
+    this.saveSide();
     this.saveMissions(); this.saveProgress();
     this.ui.showMissionResult(result);
     this.refreshUI();
@@ -1007,8 +1182,10 @@ export class Game {
     this.modal=true;this.player.speed=0;this.player.yaw=shop.frontYaw;this.playerView.overrideAnimation='talk';
     const job=shop.goodsJob?goodsJobById(shop.goodsJob):undefined;
     const jobAvailable=job&&!this.neighborhood.data.goodsDone.includes(job.id)&&!this.neighborhood.goodsActive&&!this.jobBusy;
+    // Phase 5 — a finished goods job offers a ₹0 practice replay here.
+    const jobReplayable=job&&this.neighborhood.data.goodsDone.includes(job.id)&&!this.neighborhood.goodsActive&&!this.jobBusy;
     const copy=`${shop.blurb}${job?` ${job.brief}`:''}${!shop.item&&!job?' Browse the collection; no purchase is needed here.':''}`;
-    this.ui.shop(`${shopLabel(shop)} · ${shop.hindi}`,copy,!!shop.item,false,!!jobAvailable,!!job?`${job.name} · ₹${job.reward}`:undefined);
+    this.ui.shop(`${shopLabel(shop)} · ${shop.hindi}`,copy,!!shop.item,false,!!jobAvailable,!!job?`${job.name} · ₹${job.reward}`:undefined,!!jobReplayable);
     this.syncScreen();this.updateViews(0.2);this.renderer.render(this.scene,this.camera.camera);
   }
   private orderClusterItem():void {
