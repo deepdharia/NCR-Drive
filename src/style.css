@@ -52,10 +52,29 @@ button:focus-visible { outline: 2px solid var(--gold); outline-offset: 4px; }
 .gig-tracker>span { color: var(--gold); font-size: 23px; }
 .gig-tracker strong { display: block; font-size: 11px; font-weight: 550; }
 .gig-tracker small { display: block; color: #becab4; font-size: 9px; margin-top: 6px; }
-.mode-card { position: absolute; bottom: 103px; left: 28px; }
-.mode-card>span { font-size: 8px; letter-spacing: .17em; color: #f0dab9; }
-.mode-card>strong { display: block; font-family: Georgia,serif; font-size: 27px; font-weight: 400; margin: 7px 0; }
-.mode-card>small { font-size: 10px; color: #d4d9c7; }
+.mode-card { position: absolute; bottom: 103px; left: 28px; display: flex; align-items: center; gap: 14px; }
+.mode-card .mode-text>span { font-size: 8px; letter-spacing: .17em; color: #f0dab9; }
+.mode-card .mode-text>strong { display: block; font-family: Georgia,serif; font-size: 27px; font-weight: 400; margin: 7px 0; }
+.mode-card .mode-text>small { font-size: 10px; color: #d4d9c7; }
+/* Phase 5 — analog speedometer dial (SVG; the needle is rotated per update,
+   with a short CSS transition so the 10 Hz HUD cadence still reads smooth)
+   and the top-centre compass strip (labels slide via translateX only). */
+.speedo { width: 84px; flex-shrink: 0; text-align: center; }
+.speedo svg { display: block; width: 84px; height: 84px; }
+.speedo-face { fill: #18342dd6; stroke: #e8d7b538; stroke-width: 1; }
+.speedo-tick { stroke: #d8c9a8; stroke-width: 1; }
+.speedo-tick.major { stroke-width: 1.6; }
+.speedo-tick.red, .speedo-num.red { stroke: #e08a7a; fill: #e08a7a; }
+.speedo-num { fill: #e8dcc2; font-size: 8px; text-anchor: middle; font-family: inherit; }
+.speedo-needle { stroke: var(--gold); stroke-width: 2; stroke-linecap: round; transition: transform .12s linear; }
+.speedo-hub { fill: var(--gold); }
+.speedo>span { display: block; font-size: 7px; letter-spacing: .2em; color: #e6d3af; margin-top: 2px; }
+.compass { position: absolute; top: 26px; left: 50%; transform: translateX(-50%); width: 220px; text-align: center; }
+.compass-window { overflow: hidden; height: 18px; border-bottom: 1px solid #e8d7b538; mask-image: linear-gradient(90deg, transparent, #000 18%, #000 82%, transparent); -webkit-mask-image: linear-gradient(90deg, transparent, #000 18%, #000 82%, transparent); }
+.compass-strip { position: relative; height: 18px; width: 1620px; will-change: transform; }
+.compass-strip>span { position: absolute; top: 0; transform: translateX(-50%); font-size: 11px; font-weight: 650; letter-spacing: .08em; color: #f1e5d1; }
+.compass-marker { color: var(--gold); font-size: 9px; line-height: 1; margin-top: 1px; }
+.compass>span:last-child { display: block; font-size: 8px; letter-spacing: .14em; color: #e6d3af; margin-top: 3px; }
 .interaction { display: flex; align-items: center; gap: 13px; position: absolute; bottom: 95px; left: 50%; transform: translateX(-50%); padding: 13px 18px; border: 1px solid #e5bf7f80; border-radius: 14px; background: var(--glass); backdrop-filter: blur(16px); font-size: 11px; white-space: nowrap; pointer-events: auto; }
 .interaction:disabled { opacity: .85; border-color: var(--border); }
 kbd { font-family: inherit; font-size: 9px; border: 1px solid #dfc79d77; border-radius: 5px; padding: 4px 6px; background: #e5c39312; color: #f4dfba; }
@@ -80,7 +99,7 @@ kbd { font-family: inherit; font-size: 9px; border: 1px solid #dfc79d77; border-
 .app-heading { display: flex; justify-content: space-between; align-items: center; margin: 23px 0 11px; font-size: 13px; }
 .app-heading small { font-size: 6px; letter-spacing: .15em; color: #adc0a6; }
 .phone-map { border: 1px solid #d1d8b724; border-radius: 17px; overflow: hidden; background: #10291f; }
-.phone-map canvas { width: 100%; height: 210px; object-fit: cover; display: block; }
+.phone-map canvas { width: 100%; height: auto; aspect-ratio: 1; object-fit: contain; display: block; }
 .phone-map>div { padding: 11px 13px; font-size: 10px; }
 .phone-map>div>span { color: var(--gold); font-size: 8px; margin-right: 6px; }
 .phone-map small { display: block; font-size: 8px; color: #9bb395; margin: 5px 0 0 16px; }
@@ -93,6 +112,22 @@ kbd { font-family: inherit; font-size: 9px; border: 1px solid #dfc79d77; border-
 .gig-reward span { font-size: 8px; color: #aebfa6; line-height: 1.7; }
 .gig-card .primary { width: 100%; font-size: 11px; padding: 13px; }
 .phone-footer { text-align: center; font-size: 8px; color: #86a282; padding: 14px 0 0; }
+/* Phase 1 — DelhiOS tab shell: four sections, touch-sized tabs (≥44 px). */
+.phone-tabs { display: flex; gap: 6px; margin: 14px 0 4px; }
+.phone-tabs button { flex: 1; min-height: 44px; border-radius: 12px; border: 1px solid #d1d8b724; background: #10291f; color: #b6c3a9; font-size: 11px; cursor: pointer; }
+.phone-tabs button.active { background: #cbb179; color: #14261e; border-color: #cbb179; font-weight: 600; }
+.phone-panel[hidden] { display: none; }
+.phone-mission-list { list-style: none; margin: 0; padding: 0; }
+.phone-mission-list li { font-size: 11px; line-height: 1.6; color: #d6e2cf; background: #10291f; border: 1px solid #d1d8b724; border-radius: 12px; padding: 11px 13px; margin-bottom: 8px; }
+.phone-contacts { list-style: none; margin: 0; padding: 0; }
+.phone-contacts li { background: #10291f; border: 1px solid #d1d8b724; border-radius: 12px; padding: 11px 13px; margin-bottom: 8px; }
+.phone-contacts strong { display: block; font-size: 13px; color: #e7dfc9; }
+.phone-contacts span { display: block; font-size: 9px; letter-spacing: .12em; color: var(--gold); margin-top: 3px; }
+.phone-contacts small { display: block; font-size: 10px; color: #adbea6; margin-top: 5px; line-height: 1.5; }
+.phone-wanted { background: #10291f; border: 1px solid #d1d8b724; border-radius: 17px; padding: 15px; }
+.phone-wanted strong { display: block; font-size: 17px; color: #e7dfc9; font-weight: 400; }
+.phone-wanted p { font-size: 10px; line-height: 1.7; color: #adbea6; margin: 8px 0 0; }
+.wanted-chip { align-self: center; font-size: 12px; letter-spacing: 2px; color: #ff5a4e; background: #3a1712cc; border: 1px solid #ff5a4e66; border-radius: 20px; padding: 6px 10px; }
 .phone-home { flex-shrink: 0; width: 83px; height: 4px; border-radius: 8px; background: #cbd5b46b; margin: 10px auto 0; }
 .phone-open .touch-controls,.phone-open .interaction,.phone-open .mode-card,.phone-open .desktop-help { visibility: hidden; }
 .pause-screen { position: absolute; inset: 0; display: grid; place-items: center; background: #0d281fc9; backdrop-filter: blur(15px); pointer-events: auto; z-index: 10; }
@@ -101,18 +136,40 @@ kbd { font-family: inherit; font-size: 9px; border: 1px solid #dfc79d77; border-
 .pause-screen p { font-size: 12px; color: #bdc8b1; margin-bottom: 28px; }
 .toast { position: absolute; top: 90px; left: 50%; transform: translateX(-50%); background: #234736e8; padding: 13px 18px; border: 1px solid #c9c39277; border-radius: 12px; color: #ead8b1; font-size: 11px; }
 .boot-message,.startup-error { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 25px; text-align: center; gap: 15px; }
+/* Phase 6 — boot overlay (main.ts) + welcome-screen people progress (GameUI).
+ * The overlay lives in document.body so Game's root.replaceChildren() never
+ * wipes it; it never blocks play — the Enter button enables once the Game
+ * is constructed and the overlay auto-dismisses when the residents arrive. */
+.boot-overlay { position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center; padding: 25px; background: #10281ff2; text-align: center; }
+.boot-panel { max-width: 420px; display: flex; flex-direction: column; align-items: center; gap: 14px; }
+.boot-panel h1 { font-family: Georgia, serif; font-weight: 400; font-size: clamp(40px, 7vw, 64px); line-height: 1.05; letter-spacing: -.04em; margin: 8px 0; }
+.boot-panel h1 em { color: var(--gold); }
+.boot-panel [data-boot-status] { font-size: 13px; line-height: 1.7; color: #d0d4c2; margin: 0; }
+.boot-progress { width: min(320px, 80vw); height: 8px; border-radius: 8px; background: #c8d4b924; overflow: hidden; }
+.boot-progress > div { height: 100%; width: 0%; background: var(--gold); border-radius: 8px; transition: width .2s linear; }
+.boot-detail { font-size: 10px; color: #b0bfaa; letter-spacing: .08em; margin: 0; }
+.people-progress { margin-top: 18px; max-width: 320px; }
+.people-progress span { display: block; font-size: 10px; color: #b0bfaa; letter-spacing: .08em; margin-bottom: 8px; }
+.people-progress-bar { height: 6px; border-radius: 6px; background: #c8d4b924; overflow: hidden; }
+.people-progress-bar > div { height: 100%; width: 0%; background: var(--gold); border-radius: 6px; transition: width .2s linear; }
+/* Indeterminate (server sent no Content-Length): a slow sweep instead of a fake percent. */
+.boot-progress > div.indeterminate, .people-progress-bar > div.indeterminate { width: 40% !important; animation: boot-sweep 1.4s ease-in-out infinite alternate; }
+@keyframes boot-sweep { from { margin-left: 0; } to { margin-left: 60%; } }
 .startup-error h1 { font-family: Georgia,serif; font-weight: 400; font-size: 32px; margin: 0; }
 .startup-error p { color: #bac5ad; font-size: 13px; max-width: 350px; line-height: 1.8; }
 @media (pointer:coarse) {
   .desktop-help { display: none; }
   .touch-controls { position: absolute; bottom: max(22px,env(safe-area-inset-bottom)); left: 22px; right: 22px; display: flex; justify-content: space-between; align-items: flex-end; }
-  .joystick { pointer-events: auto; touch-action: none; width: 118px; height: 118px; border-radius: 50%; background: #1a342b88; border: 1px solid #e3d2ae49; display: grid; place-items: center; backdrop-filter: blur(8px); }
-  .joystick-knob { width: 46px; height: 46px; border-radius: 50%; background: #d2d3ad40; border: 1px solid #d2d3ad7a; }
+  .joystick { pointer-events: auto; touch-action: none; width: 124px; height: 124px; border-radius: 50%; background: #1a342b88; border: 1px solid #e3d2ae49; display: grid; place-items: center; backdrop-filter: blur(8px); }
+  .joystick-knob { width: 48px; height: 48px; border-radius: 50%; background: #d2d3ad40; border: 1px solid #d2d3ad7a; }
   .joystick-cross { position: absolute; width: 88px; height: 1px; background: #d0ccae28; }
   .joystick-cross:after { content: ''; position: absolute; width: 1px; height: 88px; top: -44px; left: 44px; background: #d0ccae28; }
-  .touch-actions { display: grid; grid-template-columns: repeat(2,62px); gap: 8px; pointer-events: auto; }
-  .touch-actions button { touch-action: none; display: flex; flex-direction: column; align-items: center; justify-content: center; background: #19362ed6; border: 1px solid #d6c29369; backdrop-filter: blur(12px); border-radius: 18px; font-size: 22px; min-height: 58px; gap: 4px; }
-  .touch-actions button small { font-size: 6px; letter-spacing: .05em; }
+  /* Phase 5 — touch targets enlarged to a 66×60 px grid (was 62×58): the
+     pedal labels were the smallest tap targets on the HUD. Joystick
+     118→124 px, knob 46→48 px, for a steadier thumb anchor. */
+  .touch-actions { display: grid; grid-template-columns: repeat(2,66px); gap: 8px; pointer-events: auto; }
+  .touch-actions button { touch-action: none; display: flex; flex-direction: column; align-items: center; justify-content: center; background: #19362ed6; border: 1px solid #d6c29369; backdrop-filter: blur(12px); border-radius: 18px; font-size: 22px; min-height: 60px; gap: 4px; }
+  .touch-actions button small { font-size: 7px; letter-spacing: .05em; }
   .touch-actions .held { background: #9f99626b; }
   .mode-card { bottom: 173px; }
   .mode-card strong { font-size: 23px; }
@@ -142,6 +199,7 @@ kbd { font-family: inherit; font-size: 9px; border: 1px solid #dfc79d77; border-
   .phone { right: 10px; bottom: 10px; width: min(338px,calc(100vw - 20px)); height: calc(100dvh - 133px); border-radius: 30px; }
   .mode-card { left: 22px; }
   .mode-card strong { font-size: 22px; }
+  .compass { display: none; }
   .toast { top: 225px; width: calc(100vw - 38px); text-align: center; }
 }
 @media (max-height:500px) {
@@ -188,5 +246,14 @@ kbd { font-family: inherit; font-size: 9px; border: 1px solid #dfc79d77; border-
 .pause-screen .recovery-note { line-height: 1.6; margin: 12px 0; }
 .pause-screen { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
 
-.shop-modal{position:absolute;inset:0;z-index:60;display:grid;place-items:center;background:#101e22b8;pointer-events:auto;padding:16px}.shop-modal>div{max-width:440px;max-height:88dvh;overflow:auto;background:#ece5d5;color:#243a36;padding:28px;border-radius:18px;box-shadow:0 15px 60px #0006}.shop-modal h2{font-size:26px;margin:16px 0}.shop-modal p{line-height:1.6}.shop-modal button{display:block;width:100%;margin-top:12px}.shop-modal [hidden]{display:none}.shop-modal[hidden]{display:none}.pause-screen [data-volume]{max-width:180px}.shop-modal .graphics-button{background:#29473e;color:#f2e5c9;border-color:#29473e}
+.shop-modal{position:absolute;inset:0;z-index:60;display:grid;place-items:center;background:#101e22b8;pointer-events:auto;padding:16px}.shop-modal>div{max-width:440px;max-height:88dvh;overflow:auto;background:#ece5d5;color:#243a36;padding:28px;border-radius:18px;box-shadow:0 15px 60px #0006}.shop-modal h2{font-size:26px;margin:16px 0}.shop-modal p{line-height:1.6}.shop-modal button{display:block;width:100%;margin-top:12px}.shop-modal [hidden]{display:none}.shop-modal[hidden]{display:none}.pause-screen [data-volume], .pause-screen [data-music-volume] { max-width: 180px; }.shop-modal .graphics-button{background:#29473e;color:#f2e5c9;border-color:#29473e}
 .photo-overlay{position:absolute;inset:0;z-index:55;display:grid;place-items:end center;background:transparent;pointer-events:none;padding:0 0 28px}.photo-overlay>div{text-align:center;color:#fff;text-shadow:0 1px 8px #000a;pointer-events:auto}.photo-overlay h2{font-size:26px;margin:6px 0}.photo-overlay p{font-size:13px;margin:0 0 10px}.photo-overlay button{pointer-events:auto}.photo-overlay[hidden]{display:none}
+/* Phase 2 — mission result card. Same card treatment as .shop-modal, but
+   non-modal: it sits above the HUD (z 60) and the player dismisses it
+   while the game keeps running underneath. */
+.mission-result{position:absolute;inset:0;z-index:60;display:grid;place-items:center;background:#101e22b8;pointer-events:auto;padding:16px}.mission-result>div{max-width:440px;max-height:88dvh;overflow:auto;background:#ece5d5;color:#243a36;padding:28px;border-radius:18px;box-shadow:0 15px 60px #0006}.mission-result h2{font-size:26px;margin:16px 0}.mission-result p{line-height:1.6}.mission-result .result-stars{font-size:30px;color:#b78b36;letter-spacing:4px;margin:0}.mission-result button{display:block;width:100%;margin-top:12px}.mission-result [hidden]{display:none}.mission-result[hidden]{display:none}.mission-result .graphics-button{background:#29473e;color:#f2e5c9;border-color:#29473e}
+
+/* Phase 7 — filmic vignette overlay. Above the canvas, below the .overlay UI
+   (its children sit at z-index >= 5). Gradient is set per time-of-day by
+   PostGrade; this rule only positions it and keeps it click-through. */
+.game-vignette { position: absolute; inset: 0; z-index: 1; pointer-events: none; }

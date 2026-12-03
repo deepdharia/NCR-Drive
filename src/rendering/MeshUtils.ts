@@ -1,8 +1,12 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
-/** Batch fixed detail by material while keeping animated groups independent. */
-export function mergeStaticMeshes(group: THREE.Group): void {
+/** Batch fixed detail by material while keeping animated groups independent.
+ * Merged meshes cast + receive shadows by default (the coachwork batches);
+ * pass `{ receiveShadow: false }` for meshes inside an articulated group
+ * (wheel spin / steering spin), where receiving shadows would change the
+ * look — those groups never received shadows before. */
+export function mergeStaticMeshes(group: THREE.Group, opts: { receiveShadow?: boolean } = {}): void {
   const batches = new Map<THREE.Material, { parts: THREE.BufferGeometry[]; meshes: THREE.Mesh[] }>();
   group.updateMatrixWorld(true);
   for (const child of [...group.children]) {
@@ -18,7 +22,7 @@ export function mergeStaticMeshes(group: THREE.Group): void {
     const geometry = mergeGeometries(parts, false);
     if (geometry) {
       const mesh = new THREE.Mesh(geometry, material); mesh.name = material.name;
-      mesh.castShadow = true; mesh.receiveShadow = true;
+      mesh.castShadow = true; mesh.receiveShadow = opts.receiveShadow ?? true;
       for (const old of batch.meshes) { group.remove(old); old.geometry.dispose(); }
       group.add(mesh);
     }

@@ -8,6 +8,10 @@ import type { VehicleController } from '../vehicle/VehicleController';
  * A transition reserves AI ownership, then revalidates clearance before commit. */
 export class InteractionSystem {
  message=''; private transition: {car:VehicleController;exit:boolean;time:number;occupant:string|null}|undefined;
+ /** Door-clearance scratch: clear() runs on every interact and every
+  * step of the 1.1 s transition; the old `[...obstacles(), car.collider]`
+  * spread allocated per call. Same solids, rebuilt in place. */
+ private clearScratch: Solid[] = [];
  onDisplaced: (id:string,position:Point)=>void=()=>{};
  onTransferred:()=>void=()=>{};
  constructor(readonly player:PlayerController,public car:VehicleController,private world:CollisionWorld,private obstacles:()=>readonly Solid[]=()=>[]){}
@@ -20,7 +24,7 @@ export class InteractionSystem {
  get door():Point{return localToWorld({x:-this.car.width/2-0.8,z:0.35},this.car.position,this.car.yaw);}
  get available():boolean {return !this.busy&&(this.driving?this.car.kmh<15:this.car.kmh<2&&this.player.grounded&&distance(this.player.position,this.door)<2.2);}
  get prompt():string {if(this.busy)return 'Opening door…';if(this.message)return this.message;if(this.driving)return this.available?'Press F · Exit vehicle':'Slow below 15 km/h to exit';return this.available?(this.car.occupant?'Press F · Take civilian car':'Press F · Enter vehicle'):'Explore Market Lane · Follow DelhiNav';}
- private clear():boolean {return this.world.isClear(this.door,0.42,0,1.8,[...this.obstacles(),this.car.collider]);}
+ private clear():boolean {const solids=this.clearScratch;solids.length=0;for(const s of this.obstacles())solids.push(s);solids.push(this.car.collider);return this.world.isClear(this.door,0.42,0,1.8,solids);}
  interact():boolean {
   this.message='';if(!this.available)return false;
   if(!this.clear()){this.message='Door blocked. Find a clear space.';return false;}

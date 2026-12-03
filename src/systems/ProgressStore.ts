@@ -1,19 +1,37 @@
 import { isQualityPreset } from '../rendering/QualityProfile';
 import type { QualityPreset } from '../rendering/QualityProfile';
+import { isTimeOfDayPreset } from '../rendering/DaylightRig';
+import type { TimeOfDayPreset } from '../rendering/DaylightRig';
+import { isValidClockMinutes, PRESET_ANCHOR_MINUTES } from './GameClock';
 export interface Settings {
   performanceMode: boolean;
   graphicsQuality?: QualityPreset;
+  timeOfDay?: TimeOfDayPreset;
+  /** Phase 1 — running in-game clock, minutes since midnight (0..1440).
+   * Authoritative for the time of day; `timeOfDay` stays as the saved
+   * preset anchor for back-compat and for the rig's band lookup. */
+  clockMinutes?: number;
   steeringSensitivity: number;
   cameraSensitivity: number;
   muted?: boolean; volume?: number;
+  /** Phase 5 — generative music loop volume (0 = off). Master mute still wins. */
+  musicVolume?: number;
 }
 import { freshNeighborhood } from './Neighborhood';
 import type { NeighborhoodSave } from './Neighborhood';
-export interface Progress { version: 3; cash: number; courierCompleted: boolean; settings: Settings; neighborhood: NeighborhoodSave }
+import { loadGarageSave, freshGarageSave } from './Garage';
+import type { GarageSave } from './Garage';
+export interface Progress { version: 3; cash: number; courierCompleted: boolean; settings: Settings; neighborhood: NeighborhoodSave;
+  /** Phase 3 — garage + car ownership. OPTIONAL on purpose: saves that
+   * predate Phase 3 have no `garage` key, and the career round-trip test
+   * deep-equals a Progress literal built without it — so parse() only
+   * includes the field when the stored save actually carries one. The
+   * Game always writes it; a missing field loads as a fresh garage. */
+  garage?: GarageSave }
 export const PROGRESS_KEY = 'ncr-drive-career-v1'; // Stable key; schema version lives in the payload.
 export const BACKUP_KEY = `${PROGRESS_KEY}-backup`;
-export const defaultSettings = (): Settings => ({ performanceMode: false, steeringSensitivity: 1, cameraSensitivity: 1, muted:false, volume:0.35 });
-const freshProgress = (): Progress => ({ version: 3, cash: 15000, neighborhood: freshNeighborhood(), courierCompleted: false, settings: defaultSettings() });
+export const defaultSettings = (): Settings => ({ performanceMode: false, timeOfDay:'morning', clockMinutes: PRESET_ANCHOR_MINUTES.morning, steeringSensitivity: 1, cameraSensitivity: 1, muted:false, volume:0.35, musicVolume:0.5 });
+const freshProgress = (): Progress => ({ version: 3, cash: 15000, neighborhood: freshNeighborhood(), courierCompleted: false, settings: defaultSettings(), garage: freshGarageSave() });
 type Reader = Pick<Storage, 'getItem'>;
 export interface LoadedProgress { progress: Progress; writable: boolean; source: 'current' | 'legacy' | 'backup' | 'fresh' | 'unavailable' | 'invalid' | 'unsupported' }
 
@@ -28,10 +46,19 @@ function parse(value: string | null): Progress | null {
     const count = (v: unknown): number => Number.isSafeInteger(v) && (v as number) >= 0 && (v as number) <= 9 ? (v as number) : 0;
     const flag = (v: unknown): boolean => v === true;
     const goodsDone = Array.isArray(n.goodsDone) ? n.goodsDone.filter((x: unknown): x is string => typeof x === 'string') : [];
-    return { version: 3, cash: p.cash, neighborhood: {chai:n.chai,juice:n.juice,relationship:n.relationship,completed:n.completed,flowers:count(n.flowers),sweets:count(n.sweets),cake:count(n.cake),parkCircuit:flag(n.parkCircuit),photoViewpoint:flag(n.photoViewpoint),goodsDone}, courierCompleted: p.courierCompleted, settings: {
+    const surpriseDone = Array.isArray(n.surpriseDone) ? n.surpriseDone.filter((x: unknown): x is string => typeof x === 'string') : [];
+    const tod: TimeOfDayPreset = isTimeOfDayPreset(p.settings?.timeOfDay) ? p.settings.timeOfDay : 'morning';
+    return { version: 3, cash: p.cash, neighborhood: {chai:n.chai,juice:n.juice,relationship:n.relationship,completed:n.completed,flowers:count(n.flowers),sweets:count(n.sweets),cake:count(n.cake),parkCircuit:flag(n.parkCircuit),photoViewpoint:flag(n.photoViewpoint),goodsDone,surpriseDone}, courierCompleted: p.courierCompleted,
+      // Phase 3 garage: only carried when the stored save has one, so
+      // pre-Phase-3 saves round-trip byte-for-byte identical.
+      ...(p.garage && typeof p.garage === 'object' ? { garage: loadGarageSave(p.garage) } : {}),
+      settings: {
       muted: p.settings?.muted === true, volume: typeof p.settings?.volume === 'number' && p.settings.volume>=0 && p.settings.volume<=1 ? p.settings.volume : 0.35,
+      musicVolume: typeof p.settings?.musicVolume === 'number' && p.settings.musicVolume>=0 && p.settings.musicVolume<=1 ? p.settings.musicVolume : 0.5,
       performanceMode: p.version >= 2 && p.settings?.performanceMode === true,
       ...(p.version >= 2 && isQualityPreset(p.settings?.graphicsQuality) ? { graphicsQuality: p.settings.graphicsQuality, performanceMode: p.settings.graphicsQuality === 'low' } : {}),
+      timeOfDay: tod,
+      clockMinutes: isValidClockMinutes(p.settings?.clockMinutes) ? p.settings.clockMinutes : PRESET_ANCHOR_MINUTES[tod],
       steeringSensitivity: sensitivity(p.version >= 2 ? p.settings?.steeringSensitivity : undefined),
       cameraSensitivity: sensitivity(p.version >= 2 ? p.settings?.cameraSensitivity : undefined),
     } };
