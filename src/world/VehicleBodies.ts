@@ -31,7 +31,13 @@ import {
  *   camera is local -X, so the RHD driver sits at -X, as before).
  * - Static body meshes are merged per material (mergeStaticMeshes) to
  *   keep draw calls low; wheels, doors and the steering wheel stay
- *   separate groups because they animate.
+ *   separate groups because they animate. Phase 6 (open-world perf):
+ *   the meshes *inside* each wheel spin group (tyre / rim+spokes / hub)
+ *   and each steering spin group (rim / spokes+hub) are merged per
+ *   material too — 8 → 3 meshes per wheel, 5 → 2 per steering wheel —
+ *   while the groups themselves still spin / steer / open exactly as
+ *   before. Doors stay unmerged: panel, window and handle are three
+ *   different materials, so there is nothing to merge them with.
  * - Triangle budget: every hero body < 15,000 triangles (see
  *   estimateTriangleCount; the tests assert it). Rounded boxes are used
  *   only for the main shell / cabin; detail parts are plain boxes.
@@ -267,7 +273,12 @@ function addWheelArches(body: THREE.Group, dims: VehicleBodyDims, mats: BodyMate
   }
 }
 
-/** One road wheel: tyre + sidewall + rim disc + 5 spokes + hub. */
+/** One road wheel: tyre + sidewall + rim disc + 5 spokes + hub.
+ * Phase 6 (open-world perf): the meshes inside the spin group are merged
+ * per material (rubber tyre / chrome rim+spokes / dark hub → 3 meshes,
+ * was 8). The spin group itself still spins and the pivot still steers —
+ * only the draw calls inside the articulated group drop, so no animation
+ * changes. receiveShadow stays off, as it was for the loose meshes. */
 function buildWheel(mats: BodyMaterials, radius: number, width: number, side: number): { pivot: THREE.Group; spin: THREE.Group } {
   const pivot = new THREE.Group();
   const spin = new THREE.Group();
@@ -287,11 +298,15 @@ function buildWheel(mats: BodyMaterials, radius: number, width: number, side: nu
     spoke.rotation.x = a;
     spin.add(spoke);
   }
+  mergeStaticMeshes(spin, { receiveShadow: false });
   pivot.add(spin);
   return { pivot, spin };
 }
 
-/** Spoked steering wheel on a tilted pivot; the inner spin group turns. */
+/** Spoked steering wheel on a tilted pivot; the inner spin group turns.
+ * Phase 6 (open-world perf): spokes + hub share the dark material, so
+ * they merge to one mesh inside the spin group (5 meshes → 2). The spin
+ * group still turns with steering; nothing about the animation changes. */
 function buildSteeringWheel(mats: BodyMaterials, x: number, y: number, z: number): { pivot: THREE.Group; spin: THREE.Group } {
   const pivot = new THREE.Group();
   pivot.position.set(x, y, z);
@@ -308,6 +323,7 @@ function buildSteeringWheel(mats: BodyMaterials, x: number, y: number, z: number
   const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.03, 10), mats.dark);
   hub.rotation.x = Math.PI / 2;
   spin.add(hub);
+  mergeStaticMeshes(spin, { receiveShadow: false });
   pivot.add(spin);
   return { pivot, spin };
 }
@@ -777,6 +793,9 @@ export function buildVehicleBody(
 
   // Batch the static coachwork per material; animated groups (wheels,
   // doors, steering) are Groups, so mergeStaticMeshes leaves them alone.
+  // Their *contents* are merged per material inside the spin groups by
+  // buildWheel / buildSteeringWheel (see those builders) — the groups
+  // still animate, only the mesh count inside them drops.
   mergeStaticMeshes(body);
   const fullParts: VehicleBodyParts = {
     ...parts, group: root, body,

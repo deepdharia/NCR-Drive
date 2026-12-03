@@ -273,7 +273,7 @@ export class Game {
     // applySettings / updateViews without touching VehicleView.
     this.vehicleLamps = collectVehicleLampMaterials([...this.fleetViews.map(v => v.group), ...this.trafficViews.map(v => v.group)]);
     this.camera = new CameraRig(root.clientWidth / root.clientHeight);
-    this.interaction = new InteractionSystem(this.player, this.car, this.world, () => [...this.otherCars(),...this.people.colliders,...this.populations.flatMap(p=>p.colliders)]);
+    this.interaction = new InteractionSystem(this.player, this.car, this.world, () => this.interactionSolids());
     this.interaction.onDisplaced=(id,point)=>{const target=roadsideRetreat(point);this.people.displace(id,point,this.world.isClear(target,0.35,0,1.8,this.otherCars())?target:point);this.ui.toast('Driver retreats. Nearby neighbors are startled.');};
     this.interaction.onTransferred=()=>{this.input.reset();this.input.reverse=false;if(this.car.driving)this.camera.enterVehicle();this.refreshUI();};
     this.player.teleport({ x: this.interaction.door.x - 0.45, z: this.interaction.door.z });
@@ -528,7 +528,7 @@ export class Game {
   }
   private recover(): void {
     if (!this.started || !this.paused) return;
-    if (!recoverToRoad(this.world, this.car, this.player, [...this.otherCars(),...this.people.colliders], this.mission, this.neighborhood, this.story)) {
+    if (!recoverToRoad(this.world, this.car, this.player, this.recoverSolids(), this.mission, this.neighborhood, this.story)) {
       this.ui.recoveryStatus('No clear recovery space. Resume and move a blocking car, then try again.'); return;
     }
     this.framework.cancel(); this.saveMissions();
@@ -667,8 +667,21 @@ export class Game {
    */
   private detectImpactOffense(): void {
     const pos = this.car.position;
-    const hitPerson = [...this.people.people, ...this.populations.flatMap(p => p.people)]
-      .some(p => p.state !== 'vendor' && distance(p.position, pos) < 1.2);
+    // Phase 6 (open-world perf): the old `[...people, ...populations]`
+    // spread allocated a fresh array per impact step. Plain loops over
+    // the same people, same vendor exclusion, same 1.2 m test.
+    let hitPerson = false;
+    for (const p of this.people.people) {
+      if (p.state !== 'vendor' && distance(p.position, pos) < 1.2) { hitPerson = true; break; }
+    }
+    if (!hitPerson) {
+      for (const pop of this.populations) {
+        for (const p of pop.people) {
+          if (p.state !== 'vendor' && distance(p.position, pos) < 1.2) { hitPerson = true; break; }
+        }
+        if (hitPerson) break;
+      }
+    }
     if (hitPerson) {
       const before = this.wanted.level;
       if (this.wanted.recordOffense('hitPedestrian') > before) this.ui.toast('You hit a pedestrian! The police are coming.');
@@ -803,7 +816,7 @@ export class Game {
       this.traffic.update(step, this.world, this.trafficObstacles(), this.car.driving ? this.car.position : this.player.position);
       const focus=this.car.driving?this.car.position:this.player.position;
 
-      if(this.seated&&this.standing>0){this.standing-=step;if(this.standing<=0){const exits=[{x:this.player.position.x,z:this.player.position.z+0.85},{x:this.player.position.x-1,z:this.player.position.z+0.6}];const clear=exits.find(p=>this.world.isClear(p,0.32,0,1.8,[...this.cars.map(c=>c.collider),...this.people.colliders]));if(clear){this.stand(true);this.player.teleport(clear);}else{this.standing=0;this.playerView.overrideAnimation='sit';this.ui.toast('Someone is in front of the seat. Wait, then press F to stand.');}}}
+      if(this.seated&&this.standing>0){this.standing-=step;if(this.standing<=0){const exits=[{x:this.player.position.x,z:this.player.position.z+0.85},{x:this.player.position.x-1,z:this.player.position.z+0.6}];const standSolids=this.standScratch;standSolids.length=0;for(const c of this.cars)standSolids.push(c.collider);this.people.fillColliders(standSolids);const clear=exits.find(p=>this.world.isClear(p,0.32,0,1.8,standSolids));if(clear){this.stand(true);this.player.teleport(clear);}else{this.standing=0;this.playerView.overrideAnimation='sit';this.ui.toast('Someone is in front of the seat. Wait, then press F to stand.');}}}
       if(this.seated&&!this.standing){this.drinkTime+=step;if(this.drinkTime>=1&&!this.consumedAtSeat){this.consumedAtSeat=true;this.neighborhood.cash=this.mission.cash;const drink=this.neighborhood.drink();this.mission.cash=this.neighborhood.cash;this.playerView.overrideAnimation=drink?'sit_drink':'sit';if(drink)this.ui.toast(`Enjoying ${drink}. Press F to stand.`);}if(this.drinkTime>5)this.playerView.overrideAnimation='sit';}
       this.neighborhood.cash=this.mission.cash;
       this.rewardRetry-=step;
@@ -968,6 +981,33 @@ export class Game {
   private stepSolids: Solid[] = [];
   private stepObstacles: Solid[] = [];
   private pedestrianSolid: Solid = { x: 0, z: 0, width: 0.8, depth: 0.8, height: 1.8, yaw: 0 };
+  /** Interaction-door clearance set (other cars + all pedestrians).
+   * The InteractionSystem supplier runs on every interact and on every
+   * step of the 1.1 s entry/exit transition; the old supplier spread
+   * three fresh arrays per call. Same set, rebuilt in place. */
+  private interactionScratch: Solid[] = [];
+  private interactionSolids(): Solid[] {
+    const out = this.interactionScratch; out.length = 0;
+    const others = this.otherCars();
+    for (const s of others) out.push(s);
+    this.people.fillColliders(out);
+    for (const p of this.populations) p.fillColliders(out);
+    return out;
+  }
+  /** Recovery clearance set (other cars + Market Lane pedestrians only —
+   * exactly the set recoverToRoad took before; populations / cast /
+   * animals are NOT added, so recovery behaves identically). */
+  private recoverScratch: Solid[] = [];
+  private recoverSolids(): Solid[] {
+    const out = this.recoverScratch; out.length = 0;
+    const others = this.otherCars();
+    for (const s of others) out.push(s);
+    this.people.fillColliders(out);
+    return out;
+  }
+  /** Stand-up clearance set (all cars + Market Lane pedestrians), for
+   * the seated-standing check in the step loop. */
+  private standScratch: Solid[] = [];
   private otherCars(): Solid[] {
     // Shared scratch: every caller spreads or consumes it immediately
     // (interact / recover / the step loop); nothing holds it across a step.
@@ -1158,8 +1198,15 @@ export class Game {
   }
   private nearbySeat(){
     if(!this.player.grounded||this.player.y>=0.15)return undefined;
-    const allPeople=[...this.people.people,...this.populations.flatMap(p=>p.people)];
-    const clear=(s:{id:string;x:number;z:number;yaw:number})=>!this.people.reservations.owner(s.id)&&!this.populations.some(p=>p.reservations.owner(s.id))&&allPeople.every(p=>distance(p.position,s)>=0.75)&&this.cars.every(c=>distance(c.position,s)>Math.hypot(c.width,c.length)/2+0.5);
+    // Phase 6 (open-world perf): the old `[...people, ...populations]`
+    // spread allocated a fresh array on every refreshUI (10 Hz) and every
+    // F press. Plain loops over the same people, same 0.75 m test.
+    const clear=(s:{id:string;x:number;z:number;yaw:number})=>{
+      if(this.people.reservations.owner(s.id)||this.populations.some(p=>p.reservations.owner(s.id)))return false;
+      for(const p of this.people.people)if(distance(p.position,s)<0.75)return false;
+      for(const pop of this.populations)for(const p of pop.people)if(distance(p.position,s)<0.75)return false;
+      return this.cars.every(c=>distance(c.position,s)>Math.hypot(c.width,c.length)/2+0.5);
+    };
     const market=seats.find(s=>distance(s,this.player.position)<1.7&&clear(s));
     if(market){this.seatReservations=this.people.reservations;return market;}
     for(const pop of this.populations){const seat=pop.seats.find(s=>distance(s,this.player.position)<1.7&&clear(s));if(seat){this.seatReservations=pop.reservations;return seat;}}

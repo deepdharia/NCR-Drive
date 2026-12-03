@@ -170,19 +170,23 @@ export class StreetPeople {
   }
   this.baraatAnchor=null;
  }
- /** Phase 4 — set the procession anchor (the car) or null to hold the
-  * dancers at their assembly slots. The point is copied: the caller
-  * may reuse its own object. */
- setBaraatAnchor(anchor:Point|null):void{this.baraatAnchor=anchor?{...anchor}:null;}
+ /** Phase 6 (open-world perf) — set the procession anchor (the car) or
+  * null to hold the dancers at their assembly slots. The point is copied
+  * into a reused object (one allocation per frame before): the caller
+  * may reuse its own object, and the anchor never aliases it. */
+ setBaraatAnchor(anchor:Point|null):void{
+  if(!anchor){this.baraatAnchor=null;return;}
+  const a=this.baraatAnchor??{x:0,z:0};a.x=anchor.x;a.z=anchor.z;this.baraatAnchor=a;
+ }
  displace(id:string,point:Point,target:Point={x:point.x-3,z:point.z}):void {
   if(this.people.some(p=>p.id===id))return;
   const view=new HumanoidView(DRIVER_VARIANT);this.group.add(view.group);this.people.push({id,position:{...point},view,state:'flee',time:0,shop:0,target:{...target},civilianDriver:true,speed:0,yaw:0,waypoints:[],blocked:0,stroller:false,side:'north',trips:0,area:'market',num:Number(id.match(/\d+$/)?.[0]??0),colliderSolid:{x:point.x,z:point.z,width:0.6,depth:0.6,height:1.75,yaw:0}});this.alert=8;
  }
  private release(p:Person):void {p.waypoints=[];this.reservations.release(p.id);p.seat=undefined;}
- private leaveSeat(p:Person,world:CollisionWorld,cars:readonly VehicleController[],player?:Point):boolean {
+ private leaveSeat(p:Person,world:CollisionWorld,carSolids:readonly Solid[],player?:Point):boolean {
   if(p.state!=='drink')return true;
   const exits=[{x:p.position.x,z:p.position.z+0.8},{x:p.position.x-1.3,z:p.position.z+0.8},{x:p.position.x+1.3,z:p.position.z+0.8}];
-  const exit=exits.find(q=>world.isClear(q,0.3,0,1.8,cars.map(c=>c.collider))&&this.people.every(o=>o===p||distance(o.position,q)>=0.65)&&(!player||distance(player,q)>=0.7));
+  const exit=exits.find(q=>world.isClear(q,0.3,0,1.8,carSolids)&&this.people.every(o=>o===p||distance(o.position,q)>=0.65)&&(!player||distance(player,q)>=0.7));
   if(!exit)return false;p.position=exit;return true;
  }
  update(dt:number,world:CollisionWorld,cars:readonly VehicleController[],focus:Point,player?:Point,quality:QualityPreset='balanced'):void {
@@ -190,7 +194,7 @@ export class StreetPeople {
   // Car colliders are the same for every person this frame: build once.
   const carSolids=this.carSolids;carSolids.length=0;for(const c of cars)carSolids.push(c.collider);
   for(const p of this.people){
-   p.time+=dt;p.view.group.visible=distance(p.position,focus)<100;if(!p.view.group.visible){if(p.stroller)continue;if(p.civilianDriver){this.release(p);p.state='retreated';p.time=0;p.target={...p.position};}else if(p.state!=='vendor'&&this.leaveSeat(p,world,cars,player)){this.release(p);p.state='leave';p.time=0;p.target={x:-238+p.shop*8,z:-10.5};}continue;}
+   p.time+=dt;p.view.group.visible=distance(p.position,focus)<100;if(!p.view.group.visible){if(p.stroller)continue;if(p.civilianDriver){this.release(p);p.state='retreated';p.time=0;p.target={...p.position};}else if(p.state!=='vendor'&&this.leaveSeat(p,world,carSolids,player)){this.release(p);p.state='leave';p.time=0;p.target={x:-238+p.shop*8,z:-10.5};}continue;}
    const danger=cars.find(c=>c.kmh>15&&distance(c.position,p.position)<6);
    // Phase 1B — people LOD on the same distances as vehicles; the tier
    // only ever changes on a distance/quality crossing, so this is two
@@ -200,7 +204,7 @@ export class StreetPeople {
    // A stroller mid-crossing never diverts: they hurry straight across
    // instead (see the movement pace below). A fleeing stroller stays on
    // their own pavement — never across the carriageway to the north side.
-   if(danger&&p.state!=='vendor'&&p.state!=='flee'&&p.state!=='react'&&p.state!=='cross'&&this.leaveSeat(p,world,cars,player)){this.release(p);p.state='react';p.time=0;const dx=p.position.x-danger.position.x,dz=p.position.z-danger.position.z,len=Math.hypot(dx,dz)||1;p.target=p.civilianDriver?{x:p.position.x+dx/len*3,z:p.position.z+dz/len*3}:p.stroller?this.stepAsideTarget(p,danger):{x:p.position.x+(dx<0?-4:4),z:-12.8};this.alert=5;}
+   if(danger&&p.state!=='vendor'&&p.state!=='flee'&&p.state!=='react'&&p.state!=='cross'&&this.leaveSeat(p,world,carSolids,player)){this.release(p);p.state='react';p.time=0;const dx=p.position.x-danger.position.x,dz=p.position.z-danger.position.z,len=Math.hypot(dx,dz)||1;p.target=p.civilianDriver?{x:p.position.x+dx/len*3,z:p.position.z+dz/len*3}:p.stroller?this.stepAsideTarget(p,danger):{x:p.position.x+(dx<0?-4:4),z:-12.8};this.alert=5;}
    if(p.state==='react'&&p.time>0.8){p.state='flee';p.time=0;}
    if(p.stroller)this.updateStroller(p,cars);
    if(p.state==='walk'){
@@ -214,7 +218,7 @@ export class StreetPeople {
     const seat=seats.find(s=>s.id===p.seat)!;
     if(this.people.every(o=>o===p||distance(o.position,seat)>=0.66)&&(!player||distance(player,seat)>=0.7)&&cars.every(c=>distance(c.position,seat)>Math.hypot(c.width,c.length)/2+0.4)){p.state='drink';p.time=0;p.position={x:seat.x,z:seat.z};p.yaw=seat.yaw;}
    }
-   else if(p.state==='drink'&&p.time>9&&this.leaveSeat(p,world,cars,player)){p.state='leave';this.release(p);p.target={x:-240+p.shop*8,z:-10.5};p.time=0;}
+   else if(p.state==='drink'&&p.time>9&&this.leaveSeat(p,world,carSolids,player)){p.state='leave';this.release(p);p.target={x:-240+p.shop*8,z:-10.5};p.time=0;}
    else if((p.state==='leave'||p.state==='flee')&&!p.stroller&&(distance(p.position,p.target)<0.3||p.time>12)){
     this.release(p);if(p.civilianDriver){p.state='retreated';p.target={...p.position};}else{p.shop=(p.shop+1)%3;p.state='walk';p.target={x:shops[p.shop].x,z:-12.7};}p.time=0;
    }
@@ -243,7 +247,7 @@ export class StreetPeople {
     }
    }
    // Timeout clears every reservation; a blocked customer never owns a queue forever.
-   if(!p.stroller&&p.state!=='vendor'&&p.state!=='retreated'&&p.time>24&&this.leaveSeat(p,world,cars,player)){this.release(p);p.state='leave';p.target={x:-240+p.shop*8,z:-10.4};p.time=0;}
+   if(!p.stroller&&p.state!=='vendor'&&p.state!=='retreated'&&p.time>24&&this.leaveSeat(p,world,carSolids,player)){this.release(p);p.state='leave';p.target={x:-240+p.shop*8,z:-10.4};p.time=0;}
    const sway=(p.state==='pause'||p.state==='waitCross'||p.state==='wait'||p.state==='dance')?idleSway(p.time,p.num*1.3):0;
    p.view.group.position.set(p.position.x,PEDESTRIAN_FLOOR_OFFSET+sway,p.position.z);p.view.group.rotation.y=p.yaw;
    const anim=p.state==='vendor'?(p.shop===2?'prepare':'talk'):p.state==='dance'?'talk':p.state==='drink'?(p.time<0.8?'sit_down':p.time>8?'stand':p.shop===1?'sit_smoke':'sit_drink'):p.state==='react'?'react':p.speed>0.1?(p.state==='flee'?'flee':'walk'):p.state==='order'?'talk':'wait';
