@@ -19,6 +19,9 @@ import { nextQuality, QUALITY, resolvedQuality } from '../rendering/QualityProfi
 import { TIME_OF_DAY } from '../rendering/DaylightRig';
 import type { TimeOfDayPreset } from '../rendering/DaylightRig';
 import { CLUSTER_PLACES } from '../world/ClusterData';
+import { goodsJobById } from '../world/ClusterData';
+import type { GarageCarView } from '../systems/Garage';
+import type { TaxiJob, TaxiState } from '../systems/TaxiJob';
 import type { PeopleLoadProgress } from '../people/HumanoidView';
 import { PHONE_CONTACTS } from '../systems/PhoneState';
 import type { PhoneTab } from '../systems/PhoneState';
@@ -44,7 +47,9 @@ function speedoDial(): string {
   return `<svg viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="48" class="speedo-face"/>${ticks}<line class="speedo-needle" x1="50" y1="50" x2="50" y2="17" transform="rotate(-120 50 50)"/><circle cx="50" cy="50" r="4" class="speedo-hub"/></svg>`;
 }
 
-interface UIActions { journey:()=>void; start:()=>void; phone:()=>void; phoneTab:(tab:PhoneTab)=>void; pause:()=>void; interact:()=>void; accept:()=>void; story:()=>void; cancelStory:()=>void; deliveryBoy:()=>void; downloadCard:()=>void; dismissResult:()=>void; quality:()=>void; timeOfDay:()=>void; recover:()=>void; sensitivity:(kind:'steeringSensitivity'|'cameraSensitivity',value:number)=>void; buy:()=>void; pay:()=>void; closeShop:()=>void; supply:()=>void; cancelSupply:()=>void; receive:()=>void; receiveGoods:()=>void; cancelGoods:()=>void; exitPhoto:()=>void; audio:()=>void; volume:(value:number)=>void; musicVolume:(value:number)=>void; waypoint:(point:Point)=>void; clearWaypoint:()=>void }
+interface UIActions { journey:()=>void; start:()=>void; phone:()=>void; phoneTab:(tab:PhoneTab)=>void; pause:()=>void; interact:()=>void; accept:()=>void; story:()=>void; cancelStory:()=>void; deliveryBoy:()=>void; downloadCard:()=>void; dismissResult:()=>void; quality:()=>void; timeOfDay:()=>void; recover:()=>void; sensitivity:(kind:'steeringSensitivity'|'cameraSensitivity',value:number)=>void; buy:()=>void; pay:()=>void; closeShop:()=>void; supply:()=>void; cancelSupply:()=>void; receive:()=>void; receiveGoods:()=>void; cancelGoods:()=>void; exitPhoto:()=>void; audio:()=>void; volume:(value:number)=>void; musicVolume:(value:number)=>void; waypoint:(point:Point)=>void; clearWaypoint:()=>void;
+  /** Phase 3 — taxi job loop, garage, goods extra. */
+  taxiAccept:()=>void; taxiCancel:()=>void; garageBuy:(carId:string)=>void; garageSelect:(carId:string)=>void; garageUpgrade:(carId:string,kind:'engine'|'handling')=>void; garageRoute:(carId:string)=>void; goodsExtraAccept:()=>void; goodsExtraDecline:()=>void }
 
 const phoneIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M10 18h4"/></svg>';
 
@@ -87,7 +92,7 @@ export class GameUI {
       <aside class="phone" hidden aria-label="DelhiOS smartphone" aria-modal="true" role="dialog">
         <div class="phone-notch"></div><header class="phone-header"><span>DelhiOS<small>CONNECTED TO YOUR CITY</small></span><button data-action="phone" aria-label="Close phone">×</button></header>
         <div class="phone-scroll"><h2>Good evening,<br><em>Delhi explorer.</em></h2><div class="phone-balance"><span>YOUR BALANCE</span><strong data-cash>₹15,000</strong><small data-save>Progress saved on this device</small><small data-career>Local helper · Building trust</small></div>
-          <nav class="phone-tabs" aria-label="DelhiOS sections"><button data-action="phoneTab" data-tab="missions" class="active">Missions</button><button data-action="phoneTab" data-tab="contacts">Contacts</button><button data-action="phoneTab" data-tab="map">Map</button><button data-action="phoneTab" data-tab="wanted">Wanted</button></nav>
+          <nav class="phone-tabs" aria-label="DelhiOS sections"><button data-action="phoneTab" data-tab="missions" class="active">Missions</button><button data-action="phoneTab" data-tab="contacts">Contacts</button><button data-action="phoneTab" data-tab="map">Map</button><button data-action="phoneTab" data-tab="wanted">Wanted</button><button data-action="phoneTab" data-tab="garage">Garage</button></nav>
           <div class="phone-panel" data-phone-panel="map" hidden>
           <div class="app-heading"><span>↗ DelhiNav</span><small>LIVE GPS</small></div><div class="phone-map"><canvas aria-label="DelhiNav GPS map — click anywhere to set a waypoint" role="img" style="cursor:crosshair" title="Click anywhere to set a waypoint"></canvas><div><span>●</span> <span data-map-region>Connaught Place</span> <small data-coordinates>New Delhi, India</small></div><button class="cancel-job" data-action="clearWaypoint" hidden>Clear waypoint</button></div>
           <div class="app-heading"><span>↗ Parks & Shopping</span><small>NEW PLACES</small></div><article class="activity-card"><h3>Parks, boulevards & a viewpoint</h3><p>Route to a usable arrival point — parking or gate, never a building centre. Drive in, park, walk around.</p>${CLUSTER_PLACES.map(p => `<button class="graphics-button" data-action="place" data-x="${p.arrival.x}" data-z="${p.arrival.z}">Route → ${p.name}</button>`).join('')}</article>
@@ -99,13 +104,17 @@ export class GameUI {
           <div class="phone-panel" data-phone-panel="missions">
           <div class="app-heading"><span>↗ Missions</span><small>DELIVERY BOY · ACT 1</small></div><ul class="phone-mission-list" data-phone-missions></ul>
           <div class="app-heading"><span>↗ Delivery Boy</span><small>CHAIN 1 · 8 MISSIONS</small></div><article class="activity-card"><h3>Delivery Boy · Act 1</h3><p data-delivery-boy>Open DelhiOS to see the next delivery.</p><button class="primary" data-action="deliveryBoy">Accept next delivery →</button></article>
-          <div class="app-heading"><span>↗ Goods delivery</span><small>LOCAL JOBS</small></div><article class="activity-card"><h3 data-goods-title>No goods job yet</h3><p data-goods-status>Accept a prepared order at a cluster shop — flowers or cake — and hand it over at the destination counter.</p><button class="primary" data-action="receiveGoods" hidden>Confirm handover</button><button class="cancel-job" data-action="cancelGoods" hidden>Cancel goods delivery</button></article>
+          <div class="app-heading"><span>↗ Goods delivery</span><small>LOCAL JOBS</small></div><article class="activity-card"><h3 data-goods-title>No goods job yet</h3><p data-goods-status>Accept a prepared order at a cluster shop — flowers or cake — and hand it over at the destination counter.</p><button class="primary" data-action="receiveGoods" hidden>Confirm handover</button><button class="cancel-job" data-action="cancelGoods" hidden>Cancel goods delivery</button><button class="primary" data-action="goodsExtraAccept" hidden>Take the extra · +₹150</button><button class="cancel-job" data-action="goodsExtraDecline" hidden>Skip the extra</button></article>
+          <div class="app-heading"><span>↗ Taxi</span><small>OPTIONAL JOB · NEVER FORCED</small></div><article class="activity-card"><h3>Taxi · Delhi Cabs</h3><p data-taxi-status>Pick up passengers, drop them off, earn steady money. One job at a time — take it when you want, ignore it when you don't.</p><button class="primary" data-action="taxiAccept">Accept taxi job →</button><button class="cancel-job" data-action="taxiCancel" hidden>Cancel taxi job</button></article>
           <div class="app-heading"><span>↗ City Stories</span><small>CHAPTER 01</small></div><article class="activity-card"><span class="story-tag" data-story-name>KABIR’S EVENING RUN</span><h3 data-story-description>One evening. Three stops.</h3><p data-story-status>Collect paperwork, cross the circle and finish a handover on foot. 4 minutes · ₹1,200.</p><button class="primary" data-action="story">Start chapter →</button><p>Kabir’s Regional Dispatch: Delhi pickup → Gurugram delivery. 12 minutes · ₹2,400. All three regions remain open for exploration.</p><button class="cancel-job" data-action="journey">Start regional dispatch →</button><button class="cancel-job" data-action="cancelStory" hidden>Abandon chapter</button></article>
           <div class="app-heading"><span>◈ Hustle</span><small>LOCAL GIGS</small></div><article class="gig-card"><span class="gig-tag">YOUR FIRST GIG</span><h3>Shivaji Stadium<br>Courier Run</h3><p>One parcel. A short drive through CP. Hand it over on foot at the stadium metro.</p><div class="gig-reward"><strong>₹750</strong><span>No time limit<br>Parcel included</span></div><button class="primary" data-action="accept">Accept delivery →</button></article>
           </div>
           <div class="phone-panel" data-phone-panel="wanted" hidden>
           <div class="app-heading"><span>★ Wanted</span><small>DELHI POLICE</small></div><div class="phone-wanted"><strong data-wanted-level>Clean · No heat</strong><p data-wanted-status>Lay low and the city forgets.</p></div>
           <div class="app-heading"><span>↗ Motor pool</span><small>THREE CARS · FREE TO DRIVE</small></div><article class="activity-card"><p>Gold Parvaaz: inner circle. Additional prototype cars: west/east approaches. Any stopped civilian car is usable. Approach its right-hand door and press F. Occupied cars need a short takeover. Taken cars remain in this session and are never recycled.</p></article>
+          </div>
+          <div class="phone-panel" data-phone-panel="garage" hidden>
+          <div class="app-heading"><span>↗ Garage</span><small>YOUR CARS · UPGRADES</small></div><div data-garage></div>
           </div><p class="phone-footer">A little hustle. A bigger city.</p>
         </div><div class="phone-home"></div>
       </aside>
@@ -124,7 +133,7 @@ export class GameUI {
       switch (button.dataset.action) {
         case 'start': actions.start(); break;
         case 'phone': actions.phone(); break;
-        case 'phoneTab': { const tab = button.dataset.tab; if (tab === 'missions' || tab === 'contacts' || tab === 'map' || tab === 'wanted') actions.phoneTab(tab); break; }
+        case 'phoneTab': { const tab = button.dataset.tab; if (tab === 'missions' || tab === 'contacts' || tab === 'map' || tab === 'wanted' || tab === 'garage') actions.phoneTab(tab); break; }
         case 'pause': actions.pause(); break;
         case 'quality': actions.quality(); break;
         case 'timeOfDay': actions.timeOfDay(); break;
@@ -144,6 +153,15 @@ export class GameUI {
         case 'receive': actions.receive(); break;
         case 'receiveGoods': actions.receiveGoods(); break;
         case 'cancelGoods': actions.cancelGoods(); break;
+        case 'goodsExtraAccept': actions.goodsExtraAccept(); break;
+        case 'goodsExtraDecline': actions.goodsExtraDecline(); break;
+        case 'taxiAccept': actions.taxiAccept(); break;
+        case 'taxiCancel': actions.taxiCancel(); break;
+        case 'garageBuy': { const id = button.dataset.car; if (id) actions.garageBuy(id); break; }
+        case 'garageSelect': { const id = button.dataset.car; if (id) actions.garageSelect(id); break; }
+        case 'garageEngine': { const id = button.dataset.car; if (id) actions.garageUpgrade(id, 'engine'); break; }
+        case 'garageHandling': { const id = button.dataset.car; if (id) actions.garageUpgrade(id, 'handling'); break; }
+        case 'garageRoute': { const id = button.dataset.car; if (id) actions.garageRoute(id); break; }
         case 'exitPhoto': actions.exitPhoto(); break;
         case 'cancelSupply': actions.cancelSupply(); break;
         case 'place': { const x = Number(button.dataset.x), z = Number(button.dataset.z); if (Number.isFinite(x) && Number.isFinite(z)) actions.waypoint({ x, z }); break; }
@@ -226,7 +244,7 @@ export class GameUI {
       else if (started) this.element<HTMLButtonElement>('[aria-label="Open DelhiOS phone"]').focus({ preventScroll: true });
     }
   }
-  update(player:PlayerController,car:VehicleController,interaction:InteractionSystem,mission:CourierMission,neighborhood:Neighborhood,saveAvailable:boolean,story:StoryMission,prompt?:string,locked=false,waypoint?:Point,framework?:MissionFramework):void {
+  update(player:PlayerController,car:VehicleController,interaction:InteractionSystem,mission:CourierMission,neighborhood:Neighborhood,saveAvailable:boolean,story:StoryMission,prompt?:string,locked=false,waypoint?:Point,framework?:MissionFramework,taxi?:TaxiJob):void {
     const driving=car.driving,position=driving?car.position:player.position,region=regionAt(position);
     this.text('[data-region-title]',region==='delhi'?'Delhi · नई दिल्ली':regionLabels[region].split(' · ')[0]);
     this.text('[data-region-detail]',region==='delhi'&&position.x< -130?'Market Lane · बाज़ार गली':regionLabels[region]);this.text('[data-map-region]',regionLabels[region]);
@@ -250,14 +268,14 @@ export class GameUI {
     const courier=mission.state==='active',supply=neighborhood.active,receipt=neighborhood.job==='receipt';
     const goodsActive=neighborhood.goodsActive,goodsReceipt=neighborhood.goods==='receipt',supplyJob=neighborhood.job==='delivery'||neighborhood.job==='receipt';
     const fwActive=framework?.activeDef ?? null;
-    const target=waypoint??(fwActive?framework!.activeObjective!.target:story.active?story.step.target:courier?COURIER_TARGET:supply?(neighborhood.activeTarget??MARKET):MARKET);
+    const target=waypoint??(fwActive?framework!.activeObjective!.target:taxi?.active?taxi.target:story.active?story.step.target:courier?COURIER_TARGET:supply?(neighborhood.activeTarget??MARKET):MARKET);
     if(target!==this.routeTarget||performance.now()-this.routeTime>750){this.cachedRoute=driving?roadRoute(position,target):walkingRoute(position,target);this.routeTarget=target;this.routeTime=performance.now();}
     const route=this.cachedRoute,metres=Math.round(routeLength(route));
     // Named-road guidance: the real roads the route actually uses.
     const via=driving&&route.length?routeRoadNames(route).join(' → '):'';
     const withVia=(s:string)=>via?`${s} · via ${via}`:s;
-    this.text('[data-job-title]',fwActive?fwActive.title:story.active?story.step.title:courier?'Shivaji Stadium Courier Run':goodsActive?neighborhood.goodsName:receipt?'Cold-store receipt · Follow-up':supply?'Fruit crate → Delhi Cold Store':'Explore the neighborhood');
-    this.text('[data-distance]',fwActive?withVia(`${metres} m · ${Math.ceil(framework!.activeRemaining)}s · ${framework!.activeObjective?.title ?? ''}`):story.active?withVia(`${metres} m · ${Math.ceil(story.remaining)}s · ${story.step.mode==='foot'?'On-foot handover':'Stop in car'}`):courier?withVia(`${metres} m · Deliver on foot`):goodsReceipt?withVia(`${metres} m · Stop at the counter → DelhiOS → Confirm handover`):goodsActive?withVia(`${metres} m · Deliver the prepared order · ₹${neighborhood.goodsReward}`):receipt?withVia(`${metres} m · Stop by bay → DelhiOS → Confirm receipt`):supply?withVia(`${metres} m · Stop in the goods bay · ₹650`):`${metres} m · Visit Neem Chai on Market Lane`);
+    this.text('[data-job-title]',fwActive?fwActive.title:taxi?.active?(taxi.state==='pickup'?'Taxi · Pick up passenger':'Taxi · Passenger aboard'):story.active?story.step.title:courier?'Shivaji Stadium Courier Run':goodsActive?neighborhood.goodsName:receipt?'Cold-store receipt · Follow-up':supply?'Fruit crate → Delhi Cold Store':'Explore the neighborhood');
+    this.text('[data-distance]',fwActive?withVia(`${metres} m · ${Math.ceil(framework!.activeRemaining)}s · ${framework!.activeObjective?.title ?? ''}`):taxi?.active?withVia(`${metres} m · ${taxi.state==='pickup'?'Pick up':'Drop off'} · ₹${taxi.fare} · ${Math.ceil(taxi.remaining)}s`):story.active?withVia(`${metres} m · ${Math.ceil(story.remaining)}s · ${story.step.mode==='foot'?'On-foot handover':'Stop in car'}`):courier?withVia(`${metres} m · Deliver on foot`):goodsReceipt?withVia(`${metres} m · Stop at the counter → DelhiOS → Confirm handover`):goodsActive?withVia(`${metres} m · Deliver the prepared order · ₹${neighborhood.goodsReward}`):receipt?withVia(`${metres} m · Stop by bay → DelhiOS → Confirm receipt`):supply?withVia(`${metres} m · Stop in the goods bay · ₹650`):`${metres} m · Visit Neem Chai on Market Lane`);
     this.text('[data-coordinates]',`${position.x.toFixed(1)}, ${position.z.toFixed(1)} · ${driving?'Driving':'On foot'}`);
     this.text('[data-save]',saveAvailable?'Progress saved on this device':'Saving unavailable · Purchases and neighborhood rewards require a successful save');
     this.text('[data-career]',`Neighborhood trust ${neighborhood.data.relationship} · ${neighborhood.data.completed?'Trusted local helper':'Local explorer'}`);
@@ -266,9 +284,15 @@ export class GameUI {
     const receive=this.element<HTMLButtonElement>('[data-action="receive"]');receive.hidden=!receipt;receive.disabled=distance(position,SUPPLY_TARGET)>5||(driving?car.kmh:player.speed*3.6)>2;
     const receiveGoods=this.element<HTMLButtonElement>('[data-action="receiveGoods"]');receiveGoods.hidden=!goodsReceipt;receiveGoods.disabled=!neighborhood.goodsDropoff||distance(position,neighborhood.goodsDropoff)>5||(driving?car.kmh:player.speed*3.6)>2;
     this.element('[data-action="cancelGoods"]').hidden=!goodsActive;
+    // Phase 3 — Surprise extra: offered while the goods run is live, the
+    // pitch comes from the job def; the buttons hide once taken/declined.
+    const goodsExtraOffered = neighborhood.goodsExtra === 'offered';
+    this.element('[data-action="goodsExtraAccept"]').hidden = !goodsExtraOffered;
+    this.element('[data-action="goodsExtraDecline"]').hidden = !goodsExtraOffered;
+    const goodsExtraPitch = goodsExtraOffered ? goodsJobById(neighborhood.goodsId ?? '')?.extra?.pitch : undefined;
     this.text('[data-goods-title]',goodsActive?neighborhood.goodsName:neighborhood.data.goodsDone.length?`Goods jobs complete · ${neighborhood.data.goodsDone.length}`:'No goods job yet');
-    this.text('[data-goods-status]',goodsActive?(goodsReceipt?'At the handover counter — confirm the receipt in DelhiOS.':'Deliver the prepared order to the destination counter.'):neighborhood.data.goodsDone.length?`Completed: ${neighborhood.data.goodsDone.join(', ')}. Speak to a shop to find more work.`:'Accept a prepared order at a cluster shop — flowers or cake — and hand it over at the destination counter.');
-    const busy=courier||story.active||supply||!!fwActive;
+    this.text('[data-goods-status]',goodsExtraPitch ?? (goodsActive?(goodsReceipt?'At the handover counter — confirm the receipt in DelhiOS.':'Deliver the prepared order to the destination counter.'):neighborhood.data.goodsDone.length?`Completed: ${neighborhood.data.goodsDone.join(', ')}. Speak to a shop to find more work.`:'Accept a prepared order at a cluster shop — flowers or cake — and hand it over at the destination counter.'));
+    const busy=courier||story.active||supply||!!fwActive||!!taxi?.active;
     this.element<HTMLButtonElement>('[data-action="accept"]').disabled=mission.state!=='available'||busy;
     this.text('[data-action="accept"]',mission.state==='completed'?'Delivery complete · ₹750 earned':courier?'Delivery in progress':'Accept delivery →');
     for(const action of ['story','journey'])this.element<HTMLButtonElement>(`[data-action="${action}"]`).disabled=busy;
@@ -279,7 +303,7 @@ export class GameUI {
     this.text('[data-delivery-boy]', fwActive
       ? `${fwActive.title} · ${framework!.activeObjective?.title ?? ''} · ${Math.ceil(framework!.activeRemaining)}s left`
       : chainDone
-        ? `Chain complete — the ${FIRST_CAR_NAME} is yours! The garage opens in Phase 3.`
+        ? `Chain complete — the ${FIRST_CAR_NAME} is yours! Find it in the Garage tab.`
         : nextDelivery
           ? `${nextDelivery.title} · ${nextDelivery.giver} · ₹${nextDelivery.baseReward} · ${Math.ceil(nextDelivery.timeLimitSeconds / 60)} min`
           : 'No deliveries right now.');
@@ -306,6 +330,37 @@ export class GameUI {
   setPhoneMissions(items: string[]): void {
     const list = this.element('[data-phone-missions]');
     list.innerHTML = items.map(i => `<li>${i}</li>`).join('');
+  }
+  /**
+   * Phase 3 — Garage tab: one card per roster car. Buttons carry
+   * data-action + data-car; the Game re-validates every tap (cash,
+   * ownership, lock), so a stale button can never spend. Re-rendered on
+   * phone open and after every garage action; no persistent render cost
+   * (plain DOM, only while the phone is open).
+   */
+  setGarage(cars: (GarageCarView & { parked: string })[], cash: number): void {
+    const host = this.element('[data-garage]');
+    host.innerHTML = `<p class="phone-balance"><span>YOUR BALANCE</span><strong>₹${cash.toLocaleString('en-IN')}</strong></p>` + cars.map(c => {
+      const tiers = `Engine ${'●'.repeat(c.engine)}${'○'.repeat(3 - c.engine)} · Handling ${'●'.repeat(c.handling)}${'○'.repeat(3 - c.handling)}`;
+      const status = c.locked
+        ? `<p>${c.lockNote}</p>`
+        : c.owned
+          ? `<p>Yours${c.selected ? ' · Your ride ✓' : ''} · ${c.topSpeedKmh} km/h top · ${c.acceleration} m/s² · ${tiers}</p><p>Parked: ${c.parked}</p>`
+          : `<p>₹${c.price.toLocaleString('en-IN')} · ${c.topSpeedKmh} km/h top · ${c.acceleration} m/s² · Parked: ${c.parked}</p>`;
+      const actions = c.locked
+        ? ''
+        : !c.owned
+          ? `<button class="primary" data-action="garageBuy" data-car="${c.id}" ${cash < c.price ? 'disabled' : ''}>Buy · ₹${c.price.toLocaleString('en-IN')}</button>`
+          : `${c.selected ? '' : `<button class="graphics-button" data-action="garageSelect" data-car="${c.id}">Make it my ride</button>`}<button class="graphics-button" data-action="garageEngine" data-car="${c.id}" ${c.enginePrice === null ? 'disabled' : ''}>Engine ${c.engine + 1 > 3 ? 'MAX' : `tier ${c.engine + 1} · ₹${(c.enginePrice ?? 0).toLocaleString('en-IN')}`}</button><button class="graphics-button" data-action="garageHandling" data-car="${c.id}" ${c.handlingPrice === null ? 'disabled' : ''}>Handling ${c.handling + 1 > 3 ? 'MAX' : `tier ${c.handling + 1} · ₹${(c.handlingPrice ?? 0).toLocaleString('en-IN')}`}</button><button class="graphics-button" data-action="garageRoute" data-car="${c.id}">Route to my ride →</button>`;
+      return `<article class="activity-card"><h3>${c.name} · ${c.role}</h3>${status}${actions}</article>`;
+    }).join('');
+  }
+  /** Phase 3 — Taxi card in the Missions tab (rendered on phone open and
+   * after taxi actions; the Game owns the state). */
+  setTaxiCard(text: string, state: TaxiState, canAccept: boolean): void {
+    this.text('[data-taxi-status]', text);
+    this.element<HTMLButtonElement>('[data-action="taxiAccept"]').hidden = state !== 'available' || !canAccept;
+    this.element<HTMLButtonElement>('[data-action="taxiCancel"]').hidden = state === 'available';
   }
   /**
    * Phase 2 — mission result card (stars, payout, time, care). Non-modal:

@@ -12,15 +12,16 @@
  * (it returns early while `phone` is true), not this module.
  */
 
-export type PhoneTab = 'missions' | 'contacts' | 'map' | 'wanted';
+export type PhoneTab = 'missions' | 'contacts' | 'map' | 'wanted' | 'garage';
 
-export const PHONE_TABS: readonly PhoneTab[] = ['missions', 'contacts', 'map', 'wanted'];
+export const PHONE_TABS: readonly PhoneTab[] = ['missions', 'contacts', 'map', 'wanted', 'garage'];
 
 export const PHONE_TAB_LABELS: Record<PhoneTab, string> = {
   missions: 'Missions',
   contacts: 'Contacts',
   map: 'Map',
   wanted: 'Wanted',
+  garage: 'Garage',
 };
 
 export interface PhoneContact {
@@ -42,7 +43,7 @@ export const PHONE_CONTACTS: readonly PhoneContact[] = [
 ];
 
 export function isPhoneTab(value: unknown): value is PhoneTab {
-  return value === 'missions' || value === 'contacts' || value === 'map' || value === 'wanted';
+  return value === 'missions' || value === 'contacts' || value === 'map' || value === 'wanted' || value === 'garage';
 }
 
 export class PhoneState {

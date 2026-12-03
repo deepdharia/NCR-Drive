@@ -41,7 +41,21 @@ export class VehicleController {
   /** Set by TrafficSystem while an AI car is sounding its horn. */
   honking = false;
   private touching = false;
+  /** Phase 3 — garage tuning (engine/handling upgrades). Only the
+   * performance numbers change; width/length/height (collider + body)
+   * always read the base spec. Unset = stock. */
+  private tunedAcceleration?: number;
+  private tunedTopSpeed?: number;
   constructor(readonly spec: VehicleSpec = VEHICLE_SPECS[0]) {}
+  get effectiveAcceleration(): number { return this.tunedAcceleration ?? this.spec.acceleration; }
+  get effectiveTopSpeed(): number { return this.tunedTopSpeed ?? this.spec.maxSpeed; }
+  /** Apply garage upgrades. Non-finite or non-positive values are ignored
+   * (stock performance stays) — a bad save can never brick a car. */
+  retune(acceleration: number, maxSpeed: number): void {
+    if (Number.isFinite(acceleration) && acceleration > 0) this.tunedAcceleration = acceleration;
+    if (Number.isFinite(maxSpeed) && maxSpeed > 0) this.tunedTopSpeed = maxSpeed;
+  }
+  resetTuning(): void { this.tunedAcceleration = undefined; this.tunedTopSpeed = undefined; }
   get width(): number { return this.spec.width; }
   get length(): number { return this.spec.length; }
   get kmh(): number { return Math.abs(this.speed) * 3.6; }
@@ -76,12 +90,12 @@ export class VehicleController {
     // Handbrake at speed = drift: the rear steps out, so it scrubs far less
     // speed than a full brake and the car rotates harder on the steering.
     const drifting = input.handbrake && Math.abs(this.speed) > 5;
-    let desiredAcceleration = throttle * (throttle < 0 ? 3 : this.spec.acceleration);
+    let desiredAcceleration = throttle * (throttle < 0 ? 3 : this.effectiveAcceleration);
     if (this.braking) desiredAcceleration = -Math.sign(this.speed) * (input.handbrake ? (drifting ? 3 : 8) : 10);
     else desiredAcceleration -= Math.sign(this.speed) * (0.24 + 0.006 * this.speed * this.speed);
     this.acceleration += (desiredAcceleration - this.acceleration) * blend(9, dt);
     const oldSpeed = this.speed;
-    this.speed = clamp(this.speed + this.acceleration * dt, -8, this.spec.maxSpeed);
+    this.speed = clamp(this.speed + this.acceleration * dt, -8, this.effectiveTopSpeed);
     if (oldSpeed * this.speed < 0 && (this.braking || throttle === 0)) { this.speed = 0; this.acceleration = 0; }
     if (Math.abs(this.speed) < 0.06 && Math.abs(throttle) < 0.01) { this.speed = 0; this.acceleration = 0; }
     const limit = 0.55 + (0.15 - 0.55) * clamp(Math.abs(this.speed) / 32, 0, 1);

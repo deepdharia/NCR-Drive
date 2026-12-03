@@ -54,8 +54,13 @@ import type { PhoneTab } from '../systems/PhoneState';
 import { MissionFramework, loadMissionSave, saveMissionSave, freshMissionSave } from '../systems/MissionFramework';
 import type { MissionResult } from '../systems/MissionFramework';
 import { DELIVERY_BOY_MISSIONS, DELIVERY_BOY_CHAIN, FIRST_CAR_NAME } from '../systems/DeliveryBoyChain';
-import { loadBests, recordBest } from '../systems/Surprise';
+import { loadBests, recordBest, payoffLines } from '../systems/Surprise';
 import type { FinishRecord } from '../systems/Surprise';
+import { Garage, freshGarageSave } from '../systems/Garage';
+import type { GarageCarView } from '../systems/Garage';
+import { TaxiJob } from '../systems/TaxiJob';
+import { CargoCare, careBonus } from '../systems/CargoCare';
+import { applyDelta } from '../systems/Economy';
 import { downloadFinishCard } from '../ui/FinishCard';
 import { ClusterView } from '../world/ClusterView';
 import { LocalPopulation } from '../people/LocalPopulation';
@@ -126,7 +131,7 @@ export class Game {
   private modal=false;private shopIndex=0;private payment:number|undefined;
   private seated:string|undefined;private drinkTime=0;private standing=0;private consumedAtSeat=false;private rewardRetry=0;private handover=0;
   private waypoint?:Point;
-  private get jobBusy():boolean{return !!this.framework.active||this.story.active||this.mission.state==='active'||this.neighborhood.active;}
+  private get jobBusy():boolean{return !!this.framework.active||this.story.active||this.mission.state==='active'||this.neighborhood.active||this.taxi.active;}
   private saveAvailable = true;
   private saveWritable = true;
   private settings = defaultSettings();
@@ -140,6 +145,11 @@ export class Game {
   private framework!: MissionFramework;
   private missionBusted = false;
   private lastFinish?: FinishRecord;
+  /** Phase 3 — garage + car ownership, the taxi job loop, and cargo-care
+   * sampling for goods runs (the Surprise care bonus). */
+  private garage!: Garage;
+  private taxi = new TaxiJob();
+  private goodsCare = new CargoCare();
   /** Phase 1 — sustained-speeding timer (10 Hz block, seconds over the limit). */
   private speedTimer = 0;
   private ui: GameUI;
@@ -171,6 +181,14 @@ export class Game {
     } catch { this.saveAvailable = this.saveWritable = false; }
     this.framework ??= new MissionFramework(DELIVERY_BOY_MISSIONS);
     this.neighborhood ??= new Neighborhood({cash:this.mission.cash,neighborhood:freshNeighborhood()},next=>this.commitNeighborhood(next));
+    // Phase 3 — the garage restores from the same save (a missing `garage`
+    // key loads fresh); a Phase 2 chain completion already on record
+    // grants the Baaz here, so the unlock is never lost before the first
+    // garage visit. Tuning applies to the fleet controllers immediately.
+    let garageSave = freshGarageSave();
+    try { garageSave = loadProgress(localStorage).progress.garage ?? freshGarageSave(); } catch { /* fresh garage */ }
+    this.garage = new Garage(garageSave, this.framework.firstCarUnlocked);
+    this.applyGarageTuning();
     // Phase 1 — the clock resumes from the saved time (or its preset anchor).
     this.clock = new GameClock(this.settings.clockMinutes ?? PRESET_ANCHOR_MINUTES[this.settings.timeOfDay ?? 'morning']);
     const mobile = matchMedia('(pointer: coarse)').matches;
@@ -267,6 +285,59 @@ export class Game {
         } catch { this.ui.toast('Finish card could not be drawn on this device.'); }
       },
       dismissResult: () => this.ui.hideMissionResult(),
+      // Phase 3 — taxi job loop (optional, never forced; jobBusy blocks it
+      // while any other job runs, and it blocks other jobs while active).
+      taxiAccept: () => {
+        if (this.jobBusy) return;
+        if (!this.taxi.accept()) return;
+        this.phone = false; this.syncScreen();
+        this.ui.toast(`Taxi job — pick up at ${this.taxi.pickup.name} · ${Math.ceil(this.taxi.remaining)}s to get there.`);
+        this.refreshUI();
+      },
+      taxiCancel: () => {
+        if (!this.taxi.active) return;
+        this.taxi.cancel();
+        this.ui.toast('Taxi job cancelled. No fare, no penalty.');
+        this.syncPhonePanel(); this.refreshUI();
+      },
+      // Phase 3 — garage: buy / select / upgrade / route to your ride.
+      // Every action re-validates cash inside the Garage, so a tap can
+      // never spend money the wallet does not have.
+      garageBuy: (id: string) => {
+        const result = this.garage.buy(id, this.mission.cash);
+        if (result.success) { this.mission.cash = result.cash; this.applyGarageTuning(); this.saveProgress(); }
+        this.ui.toast(result.message);
+        this.syncPhonePanel(); this.refreshUI();
+      },
+      garageSelect: (id: string) => {
+        if (!this.garage.select(id)) return;
+        this.saveProgress();
+        this.ui.toast(`${this.garage.cars().find(c => c.id === id)?.name ?? id} is your ride — use “Route to my ride” to find it.`);
+        this.syncPhonePanel(); this.refreshUI();
+      },
+      garageUpgrade: (id: string, kind: 'engine' | 'handling') => {
+        const result = this.garage.upgrade(id, kind, this.mission.cash);
+        if (result.success) { this.mission.cash = result.cash; this.applyGarageTuning(); this.saveProgress(); }
+        this.ui.toast(result.message);
+        this.syncPhonePanel(); this.refreshUI();
+      },
+      garageRoute: (id: string) => {
+        const car = this.fleetCar(id);
+        if (!car) return;
+        this.waypoint = { ...car.position };
+        this.phone = false; this.syncScreen();
+        this.ui.toast('Waypoint set — follow the gold marker to your ride.');
+        this.refreshUI();
+      },
+      goodsExtraAccept: () => {
+        if (this.neighborhood.acceptGoodsExtra()) this.ui.toast(this.neighborhood.message);
+        this.refreshUI();
+      },
+      goodsExtraDecline: () => {
+        this.neighborhood.declineGoodsExtra();
+        this.ui.toast(this.neighborhood.message);
+        this.refreshUI();
+      },
       accept: () => {
         if (!this.jobBusy && this.mission.accept()) { this.phone = false; this.syncScreen(); this.ui.toast('Parcel collected. Follow DelhiNav and deliver on foot.'); }
       },
@@ -280,10 +351,19 @@ export class Game {
       },
       cancelStory: () => { this.story.cancel(); this.refreshUI(); },
       buy:()=>this.clusterShop?this.orderClusterItem():this.orderDrink(),pay:()=>this.pay(),closeShop:()=>this.closeShop(),
-      supply:()=>{if(this.clusterShop?.goodsJob){const job=goodsJobById(this.clusterShop.goodsJob);if(job&&!this.jobBusy&&this.neighborhood.acceptGoods(job)){this.closeShop();this.ui.toast(this.neighborhood.message);}}else if(!this.jobBusy&&this.neighborhood.accept()){this.closeShop();this.ui.toast(this.neighborhood.message);}},
+      supply:()=>{if(this.clusterShop?.goodsJob){const job=goodsJobById(this.clusterShop.goodsJob);if(job&&!this.jobBusy&&this.neighborhood.acceptGoods(job)){this.goodsCare.reset();this.closeShop();this.ui.toast(this.neighborhood.message);}}else if(!this.jobBusy&&this.neighborhood.accept()){this.closeShop();this.ui.toast(this.neighborhood.message);}},
       receive:()=>{const position=this.car.driving?this.car.position:this.player.position;this.neighborhood.cash=this.mission.cash;if(this.neighborhood.confirm(position,this.car.driving?this.car.kmh:this.player.speed*3.6)){this.mission.cash=this.neighborhood.cash;this.phone=false;this.syncScreen();}this.ui.toast(this.neighborhood.message);this.refreshUI();},
       cancelSupply:()=>{this.neighborhood.cancelJob();this.refreshUI();},
-      receiveGoods:()=>{const position=this.car.driving?this.car.position:this.player.position;this.neighborhood.cash=this.mission.cash;if(this.neighborhood.confirmGoods(position,this.car.driving?this.car.kmh:this.player.speed*3.6)){this.mission.cash=this.neighborhood.cash;this.phone=false;this.syncScreen();}this.ui.toast(this.neighborhood.message);this.refreshUI();},
+      receiveGoods:()=>{const position=this.car.driving?this.car.position:this.player.position;this.neighborhood.cash=this.mission.cash;
+        // Phase 3 — Surprise payoff: the goods run's care bonus rides in
+        // the same atomic commit as the fare (Neighborhood.confirmGoods),
+        // and the handover counter answers with the payoff dialogue.
+        const goodsId=this.neighborhood.goodsId;const care=Math.round(this.goodsCare.condition);
+        const extraCarried=this.neighborhood.goodsExtra==='carried';
+        if(this.neighborhood.confirmGoods(position,this.car.driving?this.car.kmh:this.player.speed*3.6,careBonus(this.goodsCare.condition))){this.mission.cash=this.neighborhood.cash;this.phone=false;this.syncScreen();this.goodsCare.reset();}
+        let toast=this.neighborhood.message;
+        if(goodsId&&this.neighborhood.lastGoodsSummary?.id===goodsId){const lines=payoffLines({jobId:goodsId,extra:extraCarried,condition:care});if(lines.length)toast+=` ${lines[0].text}`;}
+        this.ui.toast(toast);this.refreshUI();},
       cancelGoods:()=>{this.neighborhood.cancelGoods();this.refreshUI();},
       exitPhoto:()=>this.exitPhotoMode(),
       waypoint:(point)=>{const road=nearestRoad(point);const snap=projection(point,...ends(road));if(snap.distance>60){this.ui.toast('Tap on a road to set a waypoint.');return;}const from=this.car.driving?this.car.position:this.player.position;if(!roadRoute(from,snap.point).length){this.ui.toast('No route from here — drive closer first.');return;}this.waypoint=snap.point;vibrateTap();this.ui.toast('Waypoint set — follow the gold marker.');this.refreshUI();},
@@ -372,6 +452,23 @@ export class Game {
     this.ui.setWanted(this.wanted.level, this.wanted.status);
     this.ui.setPhoneMissions(this.missionLines());
     this.ui.setClockTime(this.clock.current);
+    // Phase 3 — garage + taxi live in the phone too; both re-render on
+    // open and after every garage/taxi action (the sim is paused here).
+    this.ui.setGarage(this.garageView(), this.mission.cash);    this.ui.setTaxiCard(this.taxiCardText(), this.taxi.state, !this.jobBusy);
+  }
+  /** Phase 3 — one garage row per roster car, with its parked location. */
+  private garageView(): (GarageCarView & { parked: string })[] {
+    return this.garage.cars().map(c => {
+      const car = this.fleetCar(c.id);
+      const parked = car ? `${regionAt(car.position)} · ${Math.round(car.position.x)}, ${Math.round(car.position.z)}` : 'Motor pool';
+      return { ...c, parked };
+    });
+  }
+  private taxiCardText(): string {
+    const taxi = this.taxi;
+    if (taxi.state === 'pickup') return `Taxi · pick up at ${taxi.pickup.name} · ${Math.ceil(taxi.remaining)}s left · fare ₹${taxi.fare} · stop in the gold marker.`;
+    if (taxi.state === 'dropoff') return `Taxi · passenger aboard → ${taxi.destination.name} · ₹${taxi.fare} + clean bonus ₹${taxi.cleanBonus} · ${Math.ceil(taxi.remaining)}s left.`;
+    return `Taxi · next fare ${taxi.pickup.name} → ${taxi.destination.name} · about ₹${taxi.fare} · ${Math.ceil(taxi.routeMetres())} m · timer starts when you accept.`;
   }
   /** Missions tab: the real Delivery Boy chain first, then the older live
    * jobs. The "arrives in Phase 2" line is gone — the chain is here. */
@@ -387,8 +484,11 @@ export class Game {
         lines.push(`${next.title} — ${next.giver} · ₹${next.baseReward} · ${Math.ceil(next.timeLimitSeconds / 60)} min · Accept below`);
         lines.push(next.briefing);
       } else if (fw.isChainComplete(DELIVERY_BOY_CHAIN)) {
-        lines.push(`Delivery Boy chain complete — the ${FIRST_CAR_NAME} is yours! The garage opens in Phase 3.`);
+        lines.push(`Delivery Boy chain complete — the ${FIRST_CAR_NAME} is yours! Find it in the Garage tab.`);
       }
+    }
+    if (this.taxi.active) {
+      lines.push(this.taxiCardText());
     }
     for (const def of DELIVERY_BOY_MISSIONS) {
       const record = fw.recordOf(def.id);
@@ -467,11 +567,11 @@ export class Game {
     this.selectNearbyCar();
     const focus=this.car.driving?this.car.position:this.player.position;
     if(this.waypoint&&distance(focus,this.waypoint)<15){this.waypoint=undefined;vibrateTap();this.ui.toast('Waypoint reached.');}
-    const target = this.waypoint??(this.framework.activeObjective?.target ?? (this.story.active ? this.story.step.target : this.mission.state==='active'?COURIER_TARGET:this.neighborhood.active?(this.neighborhood.activeTarget??MARKET):MARKET));
+    const target = this.waypoint??(this.framework.activeObjective?.target ?? (this.taxi.active ? this.taxi.target : (this.story.active ? this.story.step.target : this.mission.state==='active'?COURIER_TARGET:this.neighborhood.active?(this.neighborhood.activeTarget??MARKET):MARKET)));
     this.district.delivery.visible = distance(target,this.car.driving?this.car.position:this.player.position)>20 || this.jobBusy;
     this.district.delivery.position.set(target.x, 0, target.z);
 
-    this.ui.update(this.player, this.car, this.interaction, this.mission, this.neighborhood, this.saveAvailable, this.story,this.contextPrompt(),this.interaction.busy||this.handover>0,this.waypoint,this.framework);
+    this.ui.update(this.player, this.car, this.interaction, this.mission, this.neighborhood, this.saveAvailable, this.story,this.contextPrompt(),this.interaction.busy||this.handover>0,this.waypoint,this.framework,this.taxi);
     this.ui.setClockTime(this.clock.current);
     this.ui.setWanted(this.wanted.level, this.wanted.status);
   }
@@ -578,6 +678,24 @@ export class Game {
       if (fwEvent === 'objective') this.ui.toast(this.framework.activeObjective?.title ?? 'Objective complete');
       if (fwEvent === 'completed' || fwEvent === 'failed') this.applyMissionResult();
 
+      // Phase 3 — goods-run cargo care samples the same driven-car
+      // observation as the framework (only while a goods run is live);
+      // the care bonus rides into confirmGoods at handover.
+      if (this.neighborhood.goods === 'delivery' && this.car.driving) {
+        this.goodsCare.sample(step, { acceleration: this.car.acceleration, speed: this.car.speed, steering: this.car.steering, impact: this.car.impact });
+      }
+      // Phase 3 — taxi job loop. The fare pays exactly once, on the
+      // `delivered` event; timeout pays nothing.
+      const taxiEvent = this.taxi.update(step, this.car.driving ? this.car.position : this.player.position, this.car.driving, this.car.driving ? this.car.kmh : this.player.speed * 3.6, this.car.impact);
+      if (taxiEvent === 'boarded') this.ui.toast(`Passenger aboard — ${this.taxi.destination.name} · ₹${this.taxi.fare} fare · ${Math.ceil(this.taxi.remaining)}s on the clock.`);
+      if (taxiEvent === 'delivered') {
+        this.mission.cash = applyDelta(this.mission.cash, this.taxi.lastReward);
+        this.saveProgress();
+        this.ui.toast(`Fare paid · ₹${this.taxi.lastReward} (${this.taxi.lastRating}★ passenger) added to your Delhi Wallet.`);
+        this.refreshUI();
+      }
+      if (taxiEvent === 'timeout') { this.ui.toast('The passenger gave up and walked away — no fare.'); this.refreshUI(); }
+
       if (this.mission.update(this.car.driving ? this.car.position : this.player.position, !this.car.driving)) {
         this.saveProgress(); this.ui.toast('Parcel delivered. ₹750 added to your Delhi Wallet.'); this.refreshUI();
       }
@@ -651,6 +769,14 @@ export class Game {
   }
   private selectNearbyCar(): void {
     if (this.car.driving || this.interaction.busy || this.seated) return;
+    // Phase 3 — your garage ride wins when it is close: pressing F then
+    // enters your own car, not the nearest stranger's. Far away, the
+    // nearest car still wins (use “Route to my ride” in the Garage tab).
+    const ride = this.garage ? this.fleetCar(this.garage.selectedId) : undefined;
+    if (ride && this.garage.isOwned(this.garage.selectedId) && distance(this.player.position, ride.position) < 25) {
+      const index = this.cars.indexOf(ride);
+      if (index >= 0) { this.selected = index; this.interaction.car = this.car; return; }
+    }
     let best = this.selected, nearest = Infinity;
     this.cars.forEach((car, i) => {
       this.interaction.car = car;
@@ -686,6 +812,18 @@ export class Game {
       };
       if (result.chainComplete && !this.framework.firstCarUnlocked) {
         this.framework.firstCarUnlocked = true;
+        // Phase 3 — the Baaz stops being a dead flag: the garage hands
+        // over the keys free, right now, and it can be driven/upgraded.
+        this.garage.unlockBaaz();
+        this.applyGarageTuning();
+        this.ui.toast(`Chain complete — the ${FIRST_CAR_NAME} is yours! Find it in the Garage tab.`);
+      }
+      // Phase 3 — the fragile-cake run IS the Surprise: the Halwai
+      // counter answers the handover with the payoff dialogue, using the
+      // mission's real care score (the care bonus already paid above).
+      if (result.completed && result.missionId === 'db-05-fragile-cake') {
+        const lines = payoffLines({ jobId: 'cake-order', extra: false, condition: result.care });
+        if (lines.length) this.ui.toast(lines[0].text);
       }
     }
     this.saveMissions(); this.saveProgress();
@@ -695,13 +833,30 @@ export class Game {
   private saveProgress(): void {
     if (!this.saveWritable) { this.saveAvailable = false; return; }
     try {
-      this.saveAvailable = writeProgress(localStorage, { version: 3, cash: this.mission.cash, neighborhood:this.neighborhood.data, courierCompleted: this.mission.state === 'completed', settings: this.settings });
+      this.saveAvailable = writeProgress(localStorage, { version: 3, cash: this.mission.cash, neighborhood:this.neighborhood.data, courierCompleted: this.mission.state === 'completed', settings: this.settings, ...(this.garage ? { garage: this.garage.toSave() } : {}) });
     } catch { this.saveAvailable = false; }
   }
   private commitNeighborhood(next:WalletSnapshot):boolean {
     if(!this.saveWritable)return false;
-    try{this.saveAvailable=writeProgress(localStorage,{version:3,cash:next.cash,neighborhood:next.neighborhood,courierCompleted:this.mission.state==='completed',settings:this.settings});}catch{this.saveAvailable=false;}
+    try{this.saveAvailable=writeProgress(localStorage,{version:3,cash:next.cash,neighborhood:next.neighborhood,courierCompleted:this.mission.state==='completed',settings:this.settings, ...(this.garage ? { garage: this.garage.toSave() } : {})});}catch{this.saveAvailable=false;}
     return this.saveAvailable;
+  }
+  /** Phase 3 — apply garage tuning to the fleet controllers (engine /
+   * handling upgrades change acceleration + top speed, nothing else).
+   * The civilian duplicate (fleet[3]) keeps stock tuning. */
+  private applyGarageTuning(): void {
+    if (!this.garage) return;
+    for (let i = 0; i < 3 && i < this.fleet.length; i++) {
+      const spec = VEHICLE_SPECS[i];
+      const eff = this.garage.effectiveSpec(spec.id);
+      this.fleet[i].retune(eff.acceleration, eff.maxSpeed);
+    }
+  }
+  /** Fleet controller for a roster car id (fleet[0..2] follow
+   * VEHICLE_SPECS order); undefined for unknown ids. */
+  private fleetCar(id: string): VehicleController | undefined {
+    const index = VEHICLE_SPECS.findIndex(s => s.id === id);
+    return index >= 0 ? this.fleet[index] : undefined;
   }
   private contextPrompt():string|undefined {
     if(this.handover>0)return 'Collecting your cup…';
